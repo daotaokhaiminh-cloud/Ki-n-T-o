@@ -1,0 +1,6 @@
+{
+  "name": "Kiến Tạo Thịnh Vượng 2027",
+  "description": "Ứng dụng hoạch định tài chính cá nhân, tối ưu thuế TNCN 2026–2027 và đồng bộ dữ liệu trực tiếp về Google Sheets trên Google Drive.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
