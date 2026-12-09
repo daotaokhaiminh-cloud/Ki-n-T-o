@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { CheckCircle2, ExternalLink, X } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  ExternalLink,
+  FileSpreadsheet,
+  LayoutTemplate,
+  Loader2,
+  Lock,
+  LogOut,
+  Plus,
+  ShieldCheck,
+} from 'lucide-react';
 import {
   clearAccessToken,
   getAccessToken,
@@ -11,13 +22,12 @@ import {
 } from './services/googleAuth';
 import {
   createSpreadsheetInDrive,
-  executeUpsertPlan,
+  fetchSheetPreview,
   getSpreadsheetMetadata,
   GoogleApiError,
   hasMeaningfulPayloadData,
   invalidateSheetCache,
   listAppSpreadsheets,
-  prepareUpsertPlan,
   upsertPayloadAuto,
 } from './services/sheetsService';
 import type {
@@ -25,21 +35,28 @@ import type {
   FormPayload,
   SpreadsheetMetadata,
   SyncRecord,
-  UpsertPlan,
 } from './types/sheets';
-import { AdminSheetsModal } from './components/AdminSheetsModal';
+import { AdminPasswordModal } from './components/AdminPasswordModal';
+import { GoogleSignInButton } from './components/GoogleSignInButton';
+import { LiveSheetViewer } from './components/LiveSheetViewer';
 import { SheetManagerModal } from './components/SheetManagerModal';
-import { ConfirmSyncModal } from './components/ConfirmSyncModal';
 import {
   isValidDob,
   isValidPhoneNumber,
   RegistrationGateModal,
   type RegistrationProfileInput,
 } from './components/RegistrationGateModal';
+import { generateRandomTestPayloads } from './utils/adminAuth';
 
 const ORIGINAL_HTML_URL = '/assets/aistudio/Index_f88e0bfb.html';
+const FIXED_SPREADSHEET_ID = '15wawOLtIIn4JUVIYoB3jtlwkjksKQR63aeIrfkTR9dE';
+const FIXED_SPREADSHEET_URL =
+  'https://docs.google.com/spreadsheets/d/15wawOLtIIn4JUVIYoB3jtlwkjksKQR63aeIrfkTR9dE/edit?usp=sharing';
 const TARGET_STORAGE_KEY = 'kttv27_sheet_target';
 const SYNC_QUEUE_STORAGE_KEY = 'kttv27_sync_queue';
+const SAVED_HISTORY_STORAGE_KEY = 'kttv27_saved_history';
+const DEFAULT_SHEET_TITLE = 'Kiến Tạo Thịnh Vượng 2027 - Dữ liệu học viên';
+const DEFAULT_TAB_TITLE = 'DuLieu_KTTV2027';
 
 interface SavedTargetRef {
   spreadsheetId: string;
@@ -65,15 +82,19 @@ interface UntouchedHtmlWindow extends Window {
   };
 }
 
-function loadSavedTarget(): SavedTargetRef | null {
+function loadSavedTarget(): SavedTargetRef {
   try {
     const raw = localStorage.getItem(TARGET_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as SavedTargetRef;
-    return parsed?.spreadsheetId ? parsed : null;
+    if (raw) {
+      const parsed = JSON.parse(raw) as SavedTargetRef;
+      if (parsed?.spreadsheetId === FIXED_SPREADSHEET_ID) {
+        return parsed;
+      }
+    }
   } catch {
-    return null;
+    // Fallback to fixed spreadsheet
   }
+  return { spreadsheetId: FIXED_SPREADSHEET_ID };
 }
 
 function saveTargetRef(target: SavedTargetRef | null): void {
@@ -106,7 +127,6 @@ function saveSyncQueue(queue: Record<string, FormPayload>): void {
       localStorage.removeItem(SYNC_QUEUE_STORAGE_KEY);
       return;
     }
-    // Keep at most 25 most recent sessions
     if (keys.length > 25) {
       keys
         .sort((a, b) => (queue[a]?.seq || 0) - (queue[b]?.seq || 0))
@@ -119,6 +139,49 @@ function saveSyncQueue(queue: Record<string, FormPayload>): void {
   } catch {
     // Ignore storage errors
   }
+}
+
+function getSortedQueuedRecords(): FormPayload[] {
+  return Object.values(loadSyncQueue()).sort(
+    (a, b) => (b.seq || 0) - (a.seq || 0)
+  );
+}
+
+function loadSavedHistory(): Record<string, FormPayload> {
+  try {
+    const raw = localStorage.getItem(SAVED_HISTORY_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, FormPayload>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function recordSavedHistory(payload: FormPayload): FormPayload[] {
+  const history = loadSavedHistory();
+  history[payload.sid] = payload;
+  const keys = Object.keys(history);
+  if (keys.length > 50) {
+    keys
+      .sort((a, b) => (history[a]?.seq || 0) - (history[b]?.seq || 0))
+      .slice(0, keys.length - 50)
+      .forEach((oldKey) => {
+        delete history[oldKey];
+      });
+  }
+  try {
+    localStorage.setItem(SAVED_HISTORY_STORAGE_KEY, JSON.stringify(history));
+  } catch {
+    // Ignore storage errors
+  }
+  return Object.values(history).sort((a, b) => (b.seq || 0) - (a.seq || 0));
+}
+
+function getSortedSavedHistory(): FormPayload[] {
+  return Object.values(loadSavedHistory()).sort(
+    (a, b) => (b.seq || 0) - (a.seq || 0)
+  );
 }
 
 function readProfileFromIframeDoc(doc: Document): {
@@ -143,23 +206,27 @@ function readProfileFromIframeDoc(doc: Document): {
 
 export default function App() {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const latestPayloadRef = useRef<FormPayload | null>(null);
   const cleanupIframeListenersRef = useRef<(() => void) | null>(null);
-  const adminTapTimestampsRef = useRef<number[]>([]);
+  const iframeDebounceTimerRef = useRef<number | null>(null);
 
-  // Live refs for single-flight automatic sync queue
+  // Live refs for single-flight automatic sync
   const accessTokenRef = useRef<string | null>(getAccessToken());
   const selectedSpreadsheetRef = useRef<SpreadsheetMetadata | null>(null);
   const selectedSheetTitleRef = useRef<string>('');
-  const autoSyncEnabledRef = useRef<boolean>(false);
   const isDrainingRef = useRef<boolean>(false);
   const drainAgainRef = useRef<boolean>(false);
 
+  const [isAdminUnlocked, setIsAdminUnlocked] = useState(false);
+  const [isAdminPasswordOpen, setIsAdminPasswordOpen] = useState(false);
+
+  const [activeView, setActiveView] = useState<'program' | 'sheet'>('program');
   const [user, setUser] = useState<User | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(() =>
     getAccessToken()
   );
   const [isAuthenticating, setIsAuthenticating] = useState(false);
+  const [isConnectingSheet, setIsConnectingSheet] = useState(false);
+  const [isQuickCreatingSheet, setIsQuickCreatingSheet] = useState(false);
 
   const [driveFiles, setDriveFiles] = useState<DriveSpreadsheetFile[]>([]);
   const [isLoadingFiles, setIsLoadingFiles] = useState(false);
@@ -168,31 +235,25 @@ export default function App() {
     useState<SpreadsheetMetadata | null>(null);
   const [selectedSheetTitle, setSelectedSheetTitle] = useState<string>('');
 
-  // Auto-sync state (enabled only after explicit admin confirmation for the active Sheet)
-  const [autoSyncEnabled, setAutoSyncEnabled] = useState(false);
-  const [isAutoSyncing, setIsAutoSyncing] = useState(false);
-  const [queuedCount, setQueuedCount] = useState(
-    () => Object.keys(loadSyncQueue()).length
+  // Live Google Sheet preview state
+  const [sheetHeaders, setSheetHeaders] = useState<string[]>([]);
+  const [sheetRows, setSheetRows] = useState<string[][]>([]);
+  const [isLoadingPreview, setIsLoadingPreview] = useState(false);
+  const [isRunningBatchTest, setIsRunningBatchTest] = useState(false);
+  const [batchTestStatus, setBatchTestStatus] = useState<string | null>(null);
+
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [queuedRecords, setQueuedRecords] = useState<FormPayload[]>(() =>
+    getSortedQueuedRecords()
   );
-
-  // Hidden admin panel state (kept invisible to students)
-  const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(() => {
-    try {
-      const params = new URLSearchParams(window.location.search);
-      return (
-        params.get('admin') === 'sheet' ||
-        window.location.hash === '#admin-sheet'
-      );
-    } catch {
-      return false;
-    }
-  });
+  const [savedLocalRecords, setSavedLocalRecords] = useState<FormPayload[]>(
+    () => getSortedSavedHistory()
+  );
+  const [lastSync, setLastSync] = useState<SyncRecord | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isSheetManagerOpen, setIsSheetManagerOpen] = useState(false);
-  const [isPreparingSync, setIsPreparingSync] = useState(false);
-  const [pendingPlan, setPendingPlan] = useState<UpsertPlan | null>(null);
-  const [isExecutingSync, setIsExecutingSync] = useState(false);
 
-  // Mandatory student registration gate state
+  // Mandatory 4-field student registration gate
   const [isGateOpen, setIsGateOpen] = useState(false);
   const [gateInitialValues, setGateInitialValues] = useState({
     name: '',
@@ -201,17 +262,6 @@ export default function App() {
     phone: '',
   });
 
-  const [hasUnsyncedChanges, setHasUnsyncedChanges] = useState(
-    () => Object.keys(loadSyncQueue()).length > 0
-  );
-  const [lastSync, setLastSync] = useState<SyncRecord | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [successBanner, setSuccessBanner] = useState<{
-    message: string;
-    url: string;
-  } | null>(null);
-
-  // Keep refs synchronized with latest state
   useEffect(() => {
     accessTokenRef.current = accessToken;
   }, [accessToken]);
@@ -224,24 +274,18 @@ export default function App() {
     selectedSheetTitleRef.current = selectedSheetTitle;
   }, [selectedSheetTitle]);
 
-  useEffect(() => {
-    autoSyncEnabledRef.current = autoSyncEnabled;
-  }, [autoSyncEnabled]);
-
   const handleApiError = useCallback((err: unknown, fallback: string) => {
     if (err instanceof GoogleApiError) {
       if (err.status === 401) {
         clearAccessToken();
-        setAutoSyncEnabled(false);
-        autoSyncEnabledRef.current = false;
         setErrorMessage(
-          'Phiên kết nối Google Drive đã hết hạn. Vui lòng nhấn "Kết nối lại Google Drive" để tiếp tục.'
+          'Phiên Google Drive đã hết hạn. Vui lòng bấm "Kết nối Google Drive" để tiếp tục.'
         );
         return;
       }
       if (err.status === 403) {
         setErrorMessage(
-          'Tài khoản Google chưa có quyền chỉnh sửa bảng tính này hoặc chưa cấp đủ quyền Google Sheets/Drive.'
+          'Tài khoản Google chưa có quyền chỉnh sửa bảng tính này.'
         );
         return;
       }
@@ -251,13 +295,39 @@ export default function App() {
     setErrorMessage(err instanceof Error ? err.message : fallback);
   }, []);
 
-  // Serialized single-flight queue drainer for automatic Drive sync
+  const refreshLivePreview = useCallback(
+    async (
+      tokenArg?: string | null,
+      sheetArg?: SpreadsheetMetadata | null,
+      tabArg?: string
+    ) => {
+      const token = tokenArg ?? accessTokenRef.current;
+      const sheet = sheetArg ?? selectedSpreadsheetRef.current;
+      const tab = tabArg ?? selectedSheetTitleRef.current;
+      if (!token || !sheet || !tab) return;
+
+      setIsLoadingPreview(true);
+      try {
+        const preview = await fetchSheetPreview(
+          token,
+          sheet.spreadsheetId,
+          tab,
+          100
+        );
+        setSheetHeaders(preview.headers);
+        setSheetRows(preview.rows);
+      } catch (err) {
+        handleApiError(err, 'Không thể tải nội dung Google Sheet.');
+      } finally {
+        setIsLoadingPreview(false);
+      }
+    },
+    [handleApiError]
+  );
+
+  // Serialized single-flight automatic writer to Google Sheets on Drive
   const drainSyncQueue = useCallback(async () => {
-    if (
-      !autoSyncEnabledRef.current ||
-      !accessTokenRef.current ||
-      !selectedSpreadsheetRef.current
-    ) {
+    if (!accessTokenRef.current || !selectedSpreadsheetRef.current) {
       return;
     }
 
@@ -267,7 +337,8 @@ export default function App() {
     }
 
     isDrainingRef.current = true;
-    setIsAutoSyncing(true);
+    setIsSyncing(true);
+    let wroteAny = false;
 
     try {
       const queue = loadSyncQueue();
@@ -278,16 +349,14 @@ export default function App() {
         const sheet = selectedSpreadsheetRef.current;
         const tabTitle = selectedSheetTitleRef.current;
 
-        if (!autoSyncEnabledRef.current || !token || !sheet) {
-          break;
-        }
+        if (!token || !sheet) break;
 
         const payload = queue[sid];
         if (!payload || !hasMeaningfulPayloadData(payload)) {
           const latestQueue = loadSyncQueue();
           delete latestQueue[sid];
           saveSyncQueue(latestQueue);
-          setQueuedCount(Object.keys(latestQueue).length);
+          setQueuedRecords(getSortedQueuedRecords());
           continue;
         }
 
@@ -297,17 +366,18 @@ export default function App() {
           tabTitle,
           payload
         );
+        wroteAny = true;
 
-        // Remove from queue only if no newer payload arrived for this SID during upload
         const latestQueue = loadSyncQueue();
-        if (latestQueue[sid] && (latestQueue[sid].seq || 0) <= (payload.seq || 0)) {
+        if (
+          latestQueue[sid] &&
+          (latestQueue[sid].seq || 0) <= (payload.seq || 0)
+        ) {
           delete latestQueue[sid];
           saveSyncQueue(latestQueue);
         }
 
-        const remainingCount = Object.keys(latestQueue).length;
-        setQueuedCount(remainingCount);
-        setHasUnsyncedChanges(remainingCount > 0);
+        setQueuedRecords(getSortedQueuedRecords());
         setLastSync({
           timestamp: result.timestamp,
           action: result.action,
@@ -320,27 +390,24 @@ export default function App() {
         });
       }
     } catch (err) {
-      handleApiError(err, 'Không thể tự động đổ dữ liệu vào Google Sheet.');
+      handleApiError(err, 'Không thể đổ dữ liệu vào Google Sheet.');
     } finally {
       isDrainingRef.current = false;
-      setIsAutoSyncing(false);
+      setIsSyncing(false);
 
       if (drainAgainRef.current) {
         drainAgainRef.current = false;
-        if (
-          autoSyncEnabledRef.current &&
-          accessTokenRef.current &&
-          selectedSpreadsheetRef.current
-        ) {
+        if (accessTokenRef.current && selectedSpreadsheetRef.current) {
           void drainSyncQueue();
         }
+      } else if (wroteAny) {
+        void refreshLivePreview();
       }
     }
-  }, [handleApiError]);
+  }, [handleApiError, refreshLivePreview]);
 
-  const stagePayloadForSync = useCallback(
+  const stageAndSyncPayload = useCallback(
     (payload: FormPayload) => {
-      latestPayloadRef.current = payload;
       if (!hasMeaningfulPayloadData(payload)) {
         return;
       }
@@ -355,37 +422,39 @@ export default function App() {
       const queue = loadSyncQueue();
       queue[sid] = normalized;
       saveSyncQueue(queue);
-      setQueuedCount(Object.keys(queue).length);
-      setHasUnsyncedChanges(true);
+      setQueuedRecords(getSortedQueuedRecords());
+      setSavedLocalRecords(recordSavedHistory(normalized));
 
-      if (
-        autoSyncEnabledRef.current &&
-        accessTokenRef.current &&
-        selectedSpreadsheetRef.current
-      ) {
+      if (accessTokenRef.current && selectedSpreadsheetRef.current) {
         void drainSyncQueue();
       }
     },
     [drainSyncQueue]
   );
 
-  // Hidden keyboard shortcut (Ctrl+Shift+G / Cmd+Shift+G) to open organizer Google Sheets panel
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'g') {
-        e.preventDefault();
-        setIsAdminPanelOpen((prev) => !prev);
+  const readLivePayloadFromIframe = useCallback((): FormPayload | null => {
+    try {
+      const win = iframeRef.current?.contentWindow as UntouchedHtmlWindow | null;
+      if (win && typeof win.payload === 'function') {
+        const snapshot = win.payload();
+        if (snapshot && typeof snapshot === 'object') {
+          return snapshot;
+        }
       }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    } catch {
+      // Ignore read errors
+    }
+    return null;
   }, []);
 
-  // Clean up iframe listeners on unmount
+  // Clean up iframe listeners & timers on unmount
   useEffect(() => {
     return () => {
       cleanupIframeListenersRef.current?.();
       cleanupIframeListenersRef.current = null;
+      if (iframeDebounceTimerRef.current !== null) {
+        window.clearTimeout(iframeDebounceTimerRef.current);
+      }
     };
   }, []);
 
@@ -395,20 +464,18 @@ export default function App() {
       setUser(authUser);
       if (!authUser) {
         setSelectedSpreadsheet(null);
+        selectedSpreadsheetRef.current = null;
         setSelectedSheetTitle('');
+        selectedSheetTitleRef.current = '';
         setDriveFiles([]);
-        setAutoSyncEnabled(false);
-        autoSyncEnabledRef.current = false;
+        setSheetHeaders([]);
+        setSheetRows([]);
         invalidateSheetCache();
       }
     });
     const unsubToken = subscribeAccessToken((token) => {
       setAccessToken(token);
       accessTokenRef.current = token;
-      if (!token) {
-        setAutoSyncEnabled(false);
-        autoSyncEnabledRef.current = false;
-      }
     });
     return () => {
       unsubAuth();
@@ -416,7 +483,7 @@ export default function App() {
     };
   }, []);
 
-  const loadSpreadsheetById = useCallback(
+  const connectSpreadsheetById = useCallback(
     async (
       token: string,
       spreadsheetId: string,
@@ -432,72 +499,89 @@ export default function App() {
       selectedSpreadsheetRef.current = metadata;
       setSelectedSheetTitle(chosenTab);
       selectedSheetTitleRef.current = chosenTab;
-      // Switching sheets requires re-confirming auto-sync for the newly selected target
-      setAutoSyncEnabled(false);
-      autoSyncEnabledRef.current = false;
       saveTargetRef({
         spreadsheetId: metadata.spreadsheetId,
         sheetTitle: chosenTab,
       });
+
+      // Immediately push any entered data and load live Sheet rows
+      const live = readLivePayloadFromIframe();
+      if (live && hasMeaningfulPayloadData(live)) {
+        stageAndSyncPayload(live);
+      } else if (getSortedQueuedRecords().length > 0) {
+        void drainSyncQueue();
+      }
+      void refreshLivePreview(token, metadata, chosenTab);
+
       return metadata;
     },
-    []
+    [
+      drainSyncQueue,
+      readLivePayloadFromIframe,
+      refreshLivePreview,
+      stageAndSyncPayload,
+    ]
+  );
+
+  const connectFixedSpreadsheet = useCallback(
+    async (token: string) => {
+      setIsConnectingSheet(true);
+      setErrorMessage(null);
+      try {
+        const saved = loadSavedTarget();
+        await connectSpreadsheetById(
+          token,
+          FIXED_SPREADSHEET_ID,
+          saved.sheetTitle
+        );
+      } catch (err) {
+        handleApiError(
+          err,
+          'Không thể kết nối vào Google Sheet đích. Hãy kiểm tra quyền chỉnh sửa của tài khoản Google với bảng tính này.'
+        );
+      } finally {
+        setIsConnectingSheet(false);
+      }
+    },
+    [connectSpreadsheetById, handleApiError]
   );
 
   const refreshDriveFiles = useCallback(
-    async (token: string, autoConnectIfUnselected = false) => {
+    async (token: string) => {
       setIsLoadingFiles(true);
       try {
         const files = await listAppSpreadsheets(token);
         setDriveFiles(files);
-
-        if (autoConnectIfUnselected) {
-          const saved = loadSavedTarget();
-          if (saved?.spreadsheetId) {
-            try {
-              await loadSpreadsheetById(
-                token,
-                saved.spreadsheetId,
-                saved.sheetTitle
-              );
-              return;
-            } catch {
-              saveTargetRef(null);
-            }
-          }
-
-          if (files.length > 0) {
-            try {
-              await loadSpreadsheetById(token, files[0].id);
-            } catch {
-              // Ignore auto-select failure; admin can pick manually
-            }
-          }
-        }
-      } catch (err) {
-        handleApiError(err, 'Không thể tải danh sách Google Sheets từ Drive.');
+      } catch {
+        // Non-blocking: fixed spreadsheet connection does not depend on listing Drive files
       } finally {
         setIsLoadingFiles(false);
       }
     },
-    [handleApiError, loadSpreadsheetById]
+    []
   );
 
-  // Load Drive spreadsheets whenever we obtain a fresh in-memory access token
+  // Immediately connect directly to the user's fixed Google Sheet on sign-in
   useEffect(() => {
     if (user && accessToken) {
-      void refreshDriveFiles(accessToken, true);
+      void connectFixedSpreadsheet(accessToken);
+      void refreshDriveFiles(accessToken);
     }
-  }, [user, accessToken, refreshDriveFiles]);
+  }, [user, accessToken, connectFixedSpreadsheet, refreshDriveFiles]);
 
-  // Auto-dismiss manual admin success banner
+  // Refresh live Sheet preview whenever user switches to the "Xem Google Sheet" tab
   useEffect(() => {
-    if (!successBanner) return;
-    const timer = window.setTimeout(() => setSuccessBanner(null), 9000);
-    return () => window.clearTimeout(timer);
-  }, [successBanner]);
+    if (
+      activeView === 'sheet' &&
+      accessTokenRef.current &&
+      selectedSpreadsheetRef.current &&
+      selectedSheetTitleRef.current
+    ) {
+      void refreshLivePreview();
+    }
+  }, [activeView, refreshLivePreview]);
 
-  // Attach runtime google.script.run bridge + mandatory registration gate to untouched HTML iframe
+  // Attach runtime google.script.run bridge + direct input/change capture + mandatory 4-field gate
   const handleIframeLoad = useCallback(() => {
     cleanupIframeListenersRef.current?.();
     cleanupIframeListenersRef.current = null;
@@ -520,7 +604,7 @@ export default function App() {
           return createRunner(onSuccess);
         },
         saveData(incomingPayload: FormPayload) {
-          stagePayloadForSync(incomingPayload);
+          stageAndSyncPayload(incomingPayload);
           if (onSuccess) {
             onSuccess({ ok: true });
           }
@@ -535,7 +619,27 @@ export default function App() {
         },
       };
 
-      // Capture clicks on "Vào chương trình" (#go and #go2) before HTML's handler runs
+      // Direct debounced input/change capture on the untouched HTML so EVERY edit flows straight to Drive Sheet
+      const scheduleDirectCapture = () => {
+        if (iframeDebounceTimerRef.current !== null) {
+          window.clearTimeout(iframeDebounceTimerRef.current);
+        }
+        iframeDebounceTimerRef.current = window.setTimeout(() => {
+          iframeDebounceTimerRef.current = null;
+          try {
+            if (typeof win.payload === 'function') {
+              const snapshot = win.payload();
+              if (snapshot && typeof snapshot === 'object') {
+                stageAndSyncPayload(snapshot);
+              }
+            }
+          } catch {
+            // Ignore transient read errors
+          }
+        }, 1000);
+      };
+
+      // Require 4 fields (Họ tên, Ngày sinh, Giới tính, SĐT) when clicking "Vào chương trình" (#go, #go2)
       const onDocumentClickCapture = (e: Event) => {
         const target = e.target as HTMLElement | null;
         const enterButton = target?.closest('#go, #go2');
@@ -570,31 +674,29 @@ export default function App() {
         }
       };
 
-      // Also support hidden shortcut Ctrl+Shift+G when focus is inside the iframe
-      const onIframeKeyDown = (e: KeyboardEvent) => {
-        if (
-          (e.ctrlKey || e.metaKey) &&
-          e.shiftKey &&
-          e.key.toLowerCase() === 'g'
-        ) {
-          e.preventDefault();
-          setIsAdminPanelOpen((prev) => !prev);
-        }
-      };
-
       doc.addEventListener('click', onDocumentClickCapture, true);
-      win.addEventListener('keydown', onIframeKeyDown);
+      doc.addEventListener('input', scheduleDirectCapture);
+      doc.addEventListener('change', scheduleDirectCapture);
 
       cleanupIframeListenersRef.current = () => {
         doc.removeEventListener('click', onDocumentClickCapture, true);
-        win.removeEventListener('keydown', onIframeKeyDown);
+        doc.removeEventListener('input', scheduleDirectCapture);
+        doc.removeEventListener('change', scheduleDirectCapture);
       };
     } catch (err) {
       console.warn('Could not attach iframe bridge:', err);
     }
-  }, [stagePayloadForSync]);
+  }, [stageAndSyncPayload]);
 
-  // Write the 4 required registration fields straight into Tab Tài chính (#t1), enter program, and auto-sync to Drive Sheet
+  // Guard against cached iframe loads
+  useEffect(() => {
+    const iframe = iframeRef.current;
+    if (iframe?.contentDocument?.readyState === 'complete') {
+      handleIframeLoad();
+    }
+  }, [handleIframeLoad]);
+
+  // Submit 4 mandatory profile fields -> link to Tab Tài chính (#t1) -> enter program -> immediately push to Drive Sheet
   const handleRegistrationSubmit = useCallback(
     (profile: RegistrationProfileInput) => {
       const iframe = iframeRef.current;
@@ -628,18 +730,17 @@ export default function App() {
           fSdt.dispatchEvent(new IframeEvent('change', { bubbles: true }));
         }
 
-        // Recalculate & persist inside untouched HTML immediately
         if (typeof win.calc === 'function') {
           win.calc();
         }
         if (typeof win.payload === 'function') {
-          const freshPayload = win.payload();
-          if (freshPayload && typeof freshPayload === 'object') {
-            stagePayloadForSync(freshPayload);
+          const fresh = win.payload();
+          if (fresh && typeof fresh === 'object') {
+            stageAndSyncPayload(fresh);
           }
         }
 
-        // Open the "Hồ sơ học viên" accordion in Tab Tài chính so linked fields are immediately visible
+        // Open "Hồ sơ học viên" accordion in Tab Tài chính so linked fields are immediately visible
         const profileSection = fTen?.closest('section.acc');
         if (profileSection) {
           profileSection.classList.add('open');
@@ -647,68 +748,14 @@ export default function App() {
           heading?.setAttribute('aria-expanded', 'true');
         }
 
-        // Enter program (same action as #go/#go2 inside untouched HTML)
         doc.body.classList.add('in');
         win.scrollTo(0, 0);
       }
 
       setIsGateOpen(false);
     },
-    [stagePayloadForSync]
+    [stageAndSyncPayload]
   );
-
-  const readCurrentPayloadFromIframe = useCallback((): FormPayload | null => {
-    try {
-      const win = iframeRef.current?.contentWindow as UntouchedHtmlWindow | null;
-      if (win && typeof win.payload === 'function') {
-        const fresh = win.payload();
-        if (fresh && typeof fresh === 'object') {
-          latestPayloadRef.current = fresh;
-          return fresh;
-        }
-      }
-    } catch {
-      // Fallback below
-    }
-
-    if (latestPayloadRef.current) {
-      return latestPayloadRef.current;
-    }
-
-    const queue = loadSyncQueue();
-    const queuedEntries = Object.values(queue);
-    if (queuedEntries.length > 0) {
-      queuedEntries.sort((a, b) => (b.seq || 0) - (a.seq || 0));
-      return queuedEntries[0];
-    }
-
-    try {
-      const pendRaw = localStorage.getItem('f27pend');
-      if (pendRaw) {
-        const pend = JSON.parse(pendRaw) as Record<string, FormPayload>;
-        const entries = Object.values(pend);
-        if (entries.length > 0) {
-          entries.sort((a, b) => (b.seq || 0) - (a.seq || 0));
-          return entries[0];
-        }
-      }
-    } catch {
-      // Ignore parse errors
-    }
-
-    return null;
-  }, []);
-
-  const handleHiddenCornerTap = () => {
-    const now = Date.now();
-    const recent = adminTapTimestampsRef.current.filter((t) => now - t < 2500);
-    recent.push(now);
-    adminTapTimestampsRef.current = recent;
-    if (recent.length >= 5) {
-      adminTapTimestampsRef.current = [];
-      setIsAdminPanelOpen(true);
-    }
-  };
 
   const handleSignIn = async () => {
     setErrorMessage(null);
@@ -727,10 +774,7 @@ export default function App() {
 
   const handleSignOut = async () => {
     setErrorMessage(null);
-    setPendingPlan(null);
     setIsSheetManagerOpen(false);
-    setAutoSyncEnabled(false);
-    autoSyncEnabledRef.current = false;
     invalidateSheetCache();
     try {
       await signOutGoogle();
@@ -739,34 +783,14 @@ export default function App() {
     }
   };
 
-  const handleSelectSpreadsheetById = async (
-    spreadsheetId: string,
-    preferredTab?: string
+  const handleCreateSpreadsheet = async (
+    title = DEFAULT_SHEET_TITLE,
+    tabTitle = DEFAULT_TAB_TITLE
   ) => {
     if (!accessToken) {
-      throw new Error('Vui lòng kết nối lại Google Drive trước.');
+      throw new Error('Vui lòng kết nối Google Drive trước.');
     }
-    await loadSpreadsheetById(accessToken, spreadsheetId, preferredTab);
-  };
-
-  const handleSelectTab = (tabTitle: string) => {
-    invalidateSheetCache();
-    setSelectedSheetTitle(tabTitle);
-    selectedSheetTitleRef.current = tabTitle;
-    setAutoSyncEnabled(false);
-    autoSyncEnabledRef.current = false;
-    if (selectedSpreadsheet) {
-      saveTargetRef({
-        spreadsheetId: selectedSpreadsheet.spreadsheetId,
-        sheetTitle: tabTitle,
-      });
-    }
-  };
-
-  const handleCreateSpreadsheet = async (title: string, tabTitle: string) => {
-    if (!accessToken) {
-      throw new Error('Vui lòng kết nối lại Google Drive trước.');
-    }
+    setErrorMessage(null);
     const created = await createSpreadsheetInDrive(
       accessToken,
       title,
@@ -778,148 +802,362 @@ export default function App() {
     selectedSpreadsheetRef.current = created;
     setSelectedSheetTitle(firstTab);
     selectedSheetTitleRef.current = firstTab;
-    setAutoSyncEnabled(false);
-    autoSyncEnabledRef.current = false;
     saveTargetRef({
       spreadsheetId: created.spreadsheetId,
       sheetTitle: firstTab,
     });
-    setSuccessBanner({
-      message: `Đã tạo bảng tính "${created.title}" trên Google Drive.`,
-      url: created.spreadsheetUrl,
-    });
-    void refreshDriveFiles(accessToken, false);
-  };
+    void refreshDriveFiles(accessToken);
 
-  // Explicit admin confirmation to enable real-time automatic sync on registration & data input
-  const handleConfirmEnableAutoSync = () => {
-    if (!accessToken || !selectedSpreadsheet) return;
-    setErrorMessage(null);
-    setAutoSyncEnabled(true);
-    autoSyncEnabledRef.current = true;
-
-    // Also stage the current live form payload if meaningful and flush everything queued
-    const live = readCurrentPayloadFromIframe();
+    // Immediately flush any already entered/queued data into the new Sheet
+    const live = readLivePayloadFromIframe();
     if (live && hasMeaningfulPayloadData(live)) {
-      stagePayloadForSync(live);
-    } else {
+      stageAndSyncPayload(live);
+    } else if (getSortedQueuedRecords().length > 0) {
       void drainSyncQueue();
+    } else {
+      void refreshLivePreview(accessToken, created, firstTab);
     }
   };
 
-  const handleDisableAutoSync = () => {
-    setAutoSyncEnabled(false);
-    autoSyncEnabledRef.current = false;
-  };
-
-  const handleRequestSync = async () => {
-    setErrorMessage(null);
-
-    if (!accessToken) {
-      setErrorMessage('Vui lòng đăng nhập và kết nối Google Drive trước.');
-      return;
-    }
-
-    if (!selectedSpreadsheet) {
-      setIsSheetManagerOpen(true);
-      return;
-    }
-
-    const livePayload = readCurrentPayloadFromIframe();
-    if (!livePayload) {
-      setErrorMessage(
-        'Chưa đọc được dữ liệu từ chương trình HTML. Vui lòng chờ trang tải xong rồi thử lại.'
-      );
-      return;
-    }
-
-    setIsPreparingSync(true);
+  const handleQuickCreateFromBar = async () => {
+    setIsQuickCreatingSheet(true);
     try {
-      const plan = await prepareUpsertPlan(
-        accessToken,
-        selectedSpreadsheet.spreadsheetId,
-        selectedSheetTitle,
-        livePayload
-      );
-      setPendingPlan(plan);
+      await handleCreateSpreadsheet();
+      setActiveView('sheet');
     } catch (err) {
-      handleApiError(
-        err,
-        'Không thể kiểm tra cấu trúc Google Sheet. Vui lòng thử lại.'
-      );
+      handleApiError(err, 'Không thể tạo Google Sheet mới trên Drive.');
     } finally {
-      setIsPreparingSync(false);
+      setIsQuickCreatingSheet(false);
     }
   };
 
-  const handleConfirmSync = async () => {
-    if (!pendingPlan || !accessToken) return;
+  const handleSelectTab = (tabTitle: string) => {
+    invalidateSheetCache();
+    setSelectedSheetTitle(tabTitle);
+    selectedSheetTitleRef.current = tabTitle;
+    if (selectedSpreadsheet) {
+      saveTargetRef({
+        spreadsheetId: selectedSpreadsheet.spreadsheetId,
+        sheetTitle: tabTitle,
+      });
+      void refreshLivePreview(accessToken, selectedSpreadsheet, tabTitle);
+    }
+  };
 
-    setIsExecutingSync(true);
-    setErrorMessage(null);
-    try {
-      const result = await executeUpsertPlan(accessToken, pendingPlan);
-      invalidateSheetCache(pendingPlan.spreadsheetId, pendingPlan.sheetTitle);
-
-      // Remove synced SID from local queue
-      const queue = loadSyncQueue();
-      if (pendingPlan.payload.sid && queue[pendingPlan.payload.sid]) {
-        delete queue[pendingPlan.payload.sid];
-        saveSyncQueue(queue);
+  const handleAdminUnlockSuccess = () => {
+    setIsAdminPasswordOpen(false);
+    setIsAdminUnlocked(true);
+    setActiveView('sheet');
+    if (accessTokenRef.current && selectedSpreadsheetRef.current) {
+      if (getSortedQueuedRecords().length > 0) {
+        void drainSyncQueue();
       }
-      const remaining = Object.keys(queue).length;
-      setQueuedCount(remaining);
-      setHasUnsyncedChanges(remaining > 0);
-
-      setLastSync({
-        timestamp: result.timestamp,
-        action: result.action,
-        rowNumber: result.rowNumber,
-        columnCount: result.columnCount,
-        spreadsheetTitle: pendingPlan.spreadsheetTitle,
-        sheetTitle: pendingPlan.sheetTitle,
-        profileName: pendingPlan.payload.profile?.name || 'Học viên',
-        sid: pendingPlan.payload.sid,
-      });
-      setSuccessBanner({
-        message: `Đã ${
-          result.action === 'update' ? 'cập nhật' : 'thêm mới'
-        } dòng ${result.rowNumber} (${result.columnCount} cột) vào "${
-          pendingPlan.spreadsheetTitle
-        }" · Tab ${pendingPlan.sheetTitle}.`,
-        url: pendingPlan.spreadsheetUrl,
-      });
-      setPendingPlan(null);
-      setIsAdminPanelOpen(false);
-    } catch (err) {
-      handleApiError(err, 'Không thể ghi dữ liệu vào Google Sheet.');
-      setPendingPlan(null);
-    } finally {
-      setIsExecutingSync(false);
+      void refreshLivePreview();
     }
   };
+
+  // Lock Admin UI back to normal user mode WITHOUT signing out of Google Drive,
+  // so student inputs keep silently auto-saving to the fixed Google Sheet.
+  const handleLockAdmin = () => {
+    setIsAdminUnlocked(false);
+    setIsSheetManagerOpen(false);
+    setActiveView('program');
+  };
+
+  const handleRunRandomTests = async () => {
+    const token = accessTokenRef.current;
+    const sheet = selectedSpreadsheetRef.current;
+    const tabTitle = selectedSheetTitleRef.current;
+    if (!token || !sheet) {
+      setErrorMessage('Vui lòng kết nối Google Drive trước khi chạy test.');
+      return;
+    }
+
+    setIsRunningBatchTest(true);
+    setErrorMessage(null);
+    const samples = generateRandomTestPayloads(6);
+
+    try {
+      const savedRows: number[] = [];
+      for (let i = 0; i < samples.length; i++) {
+        const sample = samples[i];
+        setBatchTestStatus(
+          `Đang đổ mẫu ngẫu nhiên ${i + 1}/${samples.length}: ${sample.profile.name}…`
+        );
+        const result = await upsertPayloadAuto(
+          token,
+          sheet.spreadsheetId,
+          tabTitle,
+          sample
+        );
+        savedRows.push(result.rowNumber);
+        setSavedLocalRecords(recordSavedHistory(sample));
+        setLastSync({
+          timestamp: result.timestamp,
+          action: result.action,
+          rowNumber: result.rowNumber,
+          columnCount: result.columnCount,
+          spreadsheetTitle: result.spreadsheetTitle,
+          sheetTitle: result.sheetTitle,
+          profileName: sample.profile.name,
+          sid: sample.sid,
+        });
+      }
+      setBatchTestStatus(
+        `Đã test và lưu thành công 6/6 mẫu ngẫu nhiên vào Google Sheet (dòng ${savedRows[0]}–${savedRows[savedRows.length - 1]}).`
+      );
+      await refreshLivePreview(token, sheet, tabTitle);
+    } catch (err) {
+      setBatchTestStatus(null);
+      handleApiError(err, 'Lỗi khi chạy test 6 mẫu ngẫu nhiên.');
+    } finally {
+      setIsRunningBatchTest(false);
+    }
+  };
+
+  const isDriveConnected = Boolean(user && accessToken);
 
   return (
-    <div className="relative h-dvh w-full overflow-hidden bg-[#03251a]">
-      {/* Untouched HTML rendered full-screen without visible Google Drive/Sheets header */}
-      <iframe
-        ref={iframeRef}
-        src={ORIGINAL_HTML_URL}
-        title="Kiến Tạo Thịnh Vượng 2027"
-        onLoad={handleIframeLoad}
-        className="h-full w-full border-0 bg-[#03251a]"
-      />
+    <div className="flex h-dvh w-full flex-col overflow-hidden bg-[#03251a]">
+      {/* Top navigation bar: normal users only see Chương trình + Admin; all Sheet/Drive tabs are inside Admin */}
+      <header className="shrink-0 border-b border-[#c9a227]/40 bg-[#021a10] px-3 py-1.5 text-[#f6f3e8]">
+        {!isAdminUnlocked ? (
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveView('program')}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-linear-to-b from-[#f8dd7a] to-[#c9a227] px-3 py-1.5 text-xs font-bold text-[#06301f] transition cursor-pointer"
+            >
+              <LayoutTemplate className="h-3.5 w-3.5" />
+              <span>Chương trình</span>
+            </button>
 
-      {/* Invisible 5-tap corner trigger for organizer Google Sheets panel on mobile/desktop */}
-      <button
-        type="button"
-        onClick={handleHiddenCornerTap}
-        tabIndex={-1}
-        aria-hidden="true"
-        className="fixed top-0 right-0 z-20 h-7 w-7 opacity-0"
-      />
+            <button
+              type="button"
+              onClick={() => setIsAdminPasswordOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1f7a57] bg-[#063322] px-3 py-1.5 text-xs font-bold text-[#d8efe2] transition hover:border-[#c9a227] hover:bg-[#0a4a32] hover:text-[#f5d062] cursor-pointer"
+            >
+              <Lock className="h-3.5 w-3.5 text-[#f5d062]" />
+              <span>Admin</span>
+            </button>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {/* Admin tabs (matching screenshot) */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setActiveView('program')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition cursor-pointer ${
+                  activeView === 'program'
+                    ? 'bg-linear-to-b from-[#f8dd7a] to-[#c9a227] text-[#06301f]'
+                    : 'border border-[#1f7a57] bg-[#063322] text-[#d8efe2] hover:bg-[#0a4a32]'
+                }`}
+              >
+                <LayoutTemplate className="h-3.5 w-3.5" />
+                <span>Chương trình</span>
+              </button>
 
-      {/* Mandatory registration gate when clicking "Vào chương trình" */}
+              <button
+                type="button"
+                onClick={() => setActiveView('sheet')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition cursor-pointer ${
+                  activeView === 'sheet'
+                    ? 'bg-linear-to-b from-[#f8dd7a] to-[#c9a227] text-[#06301f]'
+                    : 'border border-[#1f7a57] bg-[#063322] text-[#d8efe2] hover:bg-[#0a4a32]'
+                }`}
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                <span>Xem Google Sheet</span>
+                {(sheetRows.length > 0 || savedLocalRecords.length > 0) && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-extrabold ${
+                      activeView === 'sheet'
+                        ? 'bg-[#06301f] text-[#f8dd7a]'
+                        : 'bg-[#0e5c3f] text-[#f5d062]'
+                    }`}
+                  >
+                    {sheetRows.length > 0
+                      ? sheetRows.length
+                      : savedLocalRecords.length}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {/* Admin right status, Drive controls & lock button */}
+            <div className="flex flex-wrap items-center gap-2">
+              {!isDriveConnected ? (
+                <>
+                  {queuedRecords.length > 0 && (
+                    <span className="hidden text-[11px] text-[#f5d062] sm:inline">
+                      {queuedRecords.length} bản ghi chờ đổ về Sheet
+                    </span>
+                  )}
+                  <GoogleSignInButton
+                    onClick={handleSignIn}
+                    disabled={isAuthenticating}
+                    label={
+                      isAuthenticating
+                        ? 'Đang kết nối…'
+                        : 'Kết nối Google Drive'
+                    }
+                  />
+                </>
+              ) : isConnectingSheet && !selectedSpreadsheet ? (
+                <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#1f7a57] bg-[#063322] px-3 py-1.5 text-xs font-semibold text-[#f5d062]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>Đang kết nối Sheet…</span>
+                </span>
+              ) : !selectedSpreadsheet ? (
+                <button
+                  type="button"
+                  disabled={isQuickCreatingSheet}
+                  onClick={handleQuickCreateFromBar}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-linear-to-b from-[#f8dd7a] to-[#c9a227] px-3 py-1.5 text-xs font-extrabold text-[#06301f] transition hover:brightness-105 disabled:opacity-60 cursor-pointer"
+                >
+                  {isQuickCreatingSheet ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Plus className="h-3.5 w-3.5" />
+                  )}
+                  <span>Tạo Sheet trên Drive</span>
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setActiveView('sheet')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#1f7a57] bg-[#063322] px-2.5 py-1 text-[11px] font-semibold text-[#d8efe2] transition hover:border-[#c9a227] cursor-pointer"
+                  >
+                    {isSyncing || isRunningBatchTest ? (
+                      <>
+                        <Loader2 className="h-3 w-3 animate-spin text-[#f5d062]" />
+                        <span className="text-[#f5d062]">
+                          Đang đổ về Sheet…
+                        </span>
+                      </>
+                    ) : lastSync ? (
+                      <>
+                        <CheckCircle2 className="h-3 w-3 text-[#3fd2a0]" />
+                        <span>Đã đổ dòng {lastSync.rowNumber}</span>
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="h-3 w-3 text-[#3fd2a0]" />
+                        <span>Tự động đổ về Sheet</span>
+                      </>
+                    )}
+                  </button>
+
+                  <a
+                    href={selectedSpreadsheet.spreadsheetUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#c9a227]/60 bg-[#0a4a32] px-2.5 py-1 text-xs font-bold text-[#f5d062] transition hover:bg-[#0e5c3f]"
+                  >
+                    <span>Mở Drive</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+
+                  <button
+                    type="button"
+                    onClick={handleSignOut}
+                    className="rounded-lg border border-[#1f7a57] bg-[#063322] p-1.5 text-[#9ec4b0] transition hover:text-white cursor-pointer"
+                    title={`Đăng xuất Google (${user?.email ?? ''})`}
+                    aria-label="Đăng xuất Google"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              )}
+
+              <button
+                type="button"
+                onClick={handleLockAdmin}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#c9a227]/60 bg-[#063322] px-2.5 py-1 text-xs font-bold text-[#f5d062] transition hover:bg-[#0a4a32] cursor-pointer"
+                title="Ẩn tab Admin (vẫn giữ tự động lưu ngầm cho người dùng)"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-[#3fd2a0]" />
+                <span>Khóa Admin</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {isAdminUnlocked && errorMessage && (
+          <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg border border-red-400/50 bg-red-950/80 px-3 py-1.5 text-xs text-red-100">
+            <div className="flex items-center gap-1.5">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-300" />
+              <span>{errorMessage}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setErrorMessage(null)}
+              className="shrink-0 font-semibold text-red-200 hover:text-white cursor-pointer"
+            >
+              Đóng
+            </button>
+          </div>
+        )}
+      </header>
+
+      {/* Main area: keep untouched HTML iframe always mounted so switching tabs never loses form state */}
+      <div className="relative flex-1 overflow-hidden">
+        <iframe
+          ref={iframeRef}
+          src={ORIGINAL_HTML_URL}
+          title="Kiến Tạo Thịnh Vượng 2027"
+          onLoad={handleIframeLoad}
+          className={`h-full w-full border-0 bg-[#03251a] ${
+            !isAdminUnlocked || activeView === 'program' ? 'block' : 'hidden'
+          }`}
+        />
+
+        {isAdminUnlocked && activeView === 'sheet' && (
+          <LiveSheetViewer
+            user={user}
+            hasAccessToken={Boolean(accessToken)}
+            isAuthenticating={isAuthenticating}
+            isConnectingSheet={isConnectingSheet}
+            isSyncing={isSyncing}
+            isLoadingPreview={isLoadingPreview}
+            isRunningBatchTest={isRunningBatchTest}
+            batchTestStatus={batchTestStatus}
+            fixedSpreadsheetUrl={FIXED_SPREADSHEET_URL}
+            selectedSpreadsheet={selectedSpreadsheet}
+            selectedSheetTitle={selectedSheetTitle}
+            sheetHeaders={sheetHeaders}
+            sheetRows={sheetRows}
+            queuedRecords={queuedRecords}
+            savedLocalRecords={savedLocalRecords}
+            lastSync={lastSync}
+            onSignIn={handleSignIn}
+            onRetryConnectFixedSheet={() => {
+              if (accessToken) {
+                void connectFixedSpreadsheet(accessToken);
+              }
+            }}
+            onCreateDefaultSheet={() => handleCreateSpreadsheet()}
+            onConnectById={async (id) => {
+              if (!accessToken) {
+                throw new Error('Vui lòng kết nối Google Drive trước.');
+              }
+              await connectSpreadsheetById(accessToken, id);
+            }}
+            onSelectTab={handleSelectTab}
+            onRefreshPreview={() => {
+              void refreshLivePreview();
+            }}
+            onOpenSheetManager={() => setIsSheetManagerOpen(true)}
+            onRunRandomTests={() => {
+              void handleRunRandomTests();
+            }}
+          />
+        )}
+      </div>
+
+      {/* Mandatory 4-field registration gate when clicking "Vào chương trình" */}
       <RegistrationGateModal
         isOpen={isGateOpen}
         initialValues={gateInitialValues}
@@ -927,33 +1165,16 @@ export default function App() {
         onClose={() => setIsGateOpen(false)}
       />
 
-      {/* Hidden Organizer Google Drive & Sheets Panel (Ctrl+Shift+G / 5-tap corner / ?admin=sheet) */}
-      <AdminSheetsModal
-        isOpen={isAdminPanelOpen}
-        user={user}
-        hasAccessToken={Boolean(accessToken)}
-        isAuthenticating={isAuthenticating}
-        isPreparingSync={isPreparingSync}
-        isAutoSyncing={isAutoSyncing}
-        autoSyncEnabled={autoSyncEnabled}
-        queuedCount={queuedCount}
-        selectedSpreadsheet={selectedSpreadsheet}
-        selectedSheetTitle={selectedSheetTitle}
-        hasUnsyncedChanges={hasUnsyncedChanges}
-        lastSync={lastSync}
-        errorMessage={errorMessage}
-        onClose={() => setIsAdminPanelOpen(false)}
-        onSignIn={handleSignIn}
-        onSignOut={handleSignOut}
-        onOpenSheetManager={() => setIsSheetManagerOpen(true)}
-        onRequestSync={handleRequestSync}
-        onConfirmEnableAutoSync={handleConfirmEnableAutoSync}
-        onDisableAutoSync={handleDisableAutoSync}
-        onDismissError={() => setErrorMessage(null)}
+      {/* Admin password modal */}
+      <AdminPasswordModal
+        isOpen={isAdminPasswordOpen}
+        onSuccess={handleAdminUnlockSuccess}
+        onClose={() => setIsAdminPasswordOpen(false)}
       />
 
+      {/* Optional Sheet switcher / creator modal (Admin only) */}
       <SheetManagerModal
-        isOpen={isSheetManagerOpen}
+        isOpen={isAdminUnlocked && isSheetManagerOpen}
         userEmail={user?.email ?? ''}
         driveFiles={driveFiles}
         isLoadingFiles={isLoadingFiles}
@@ -962,53 +1183,19 @@ export default function App() {
         onClose={() => setIsSheetManagerOpen(false)}
         onRefreshFiles={() => {
           if (accessToken) {
-            void refreshDriveFiles(accessToken, false);
+            void refreshDriveFiles(accessToken);
           }
         }}
-        onSelectSpreadsheetById={handleSelectSpreadsheetById}
+        onSelectSpreadsheetById={async (id, tab) => {
+          if (!accessToken) {
+            throw new Error('Vui lòng kết nối Google Drive trước.');
+          }
+          await connectSpreadsheetById(accessToken, id, tab);
+          setIsSheetManagerOpen(false);
+        }}
         onSelectTab={handleSelectTab}
         onCreateSpreadsheet={handleCreateSpreadsheet}
       />
-
-      <ConfirmSyncModal
-        plan={pendingPlan}
-        isExecuting={isExecutingSync}
-        onConfirm={handleConfirmSync}
-        onCancel={() => {
-          if (!isExecutingSync) {
-            setPendingPlan(null);
-          }
-        }}
-      />
-
-      {successBanner && (
-        <div
-          role="status"
-          className="fixed bottom-4 left-4 z-40 flex max-w-md items-start gap-2.5 rounded-2xl border border-[#f5d062]/70 bg-[#021a10]/95 px-4 py-3 text-xs text-[#f6f3e8] shadow-2xl backdrop-blur-sm"
-        >
-          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#3fd2a0]" />
-          <div className="min-w-0 flex-1">
-            <p className="leading-relaxed">{successBanner.message}</p>
-            <a
-              href={successBanner.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="mt-1 inline-flex items-center gap-1 font-bold text-[#f5d062] underline-offset-2 hover:underline"
-            >
-              <span>Mở Google Sheet trên Drive</span>
-              <ExternalLink className="h-3 w-3" />
-            </a>
-          </div>
-          <button
-            type="button"
-            onClick={() => setSuccessBanner(null)}
-            className="rounded p-0.5 text-[#9ec4b0] hover:text-white cursor-pointer"
-            aria-label="Đóng thông báo"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-      )}
     </div>
   );
 }

@@ -200,6 +200,14 @@ export async function createSpreadsheetInDrive(
   return mapSpreadsheetMetadata(raw);
 }
 
+function sanitizeCellValue(value: unknown): string | number {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : '';
+  }
+  return String(value);
+}
+
 function buildPayloadColumnMap(
   payload: FormPayload,
   savedAtLabel: string
@@ -216,13 +224,13 @@ function buildPayloadColumnMap(
 
   if (payload.fields && typeof payload.fields === 'object') {
     for (const [key, value] of Object.entries(payload.fields)) {
-      map.set(key, value === null || value === undefined ? '' : value);
+      map.set(key, sanitizeCellValue(value));
     }
   }
 
   if (payload.results && typeof payload.results === 'object') {
     for (const [key, value] of Object.entries(payload.results)) {
-      map.set(key, value === null || value === undefined ? '' : value);
+      map.set(key, sanitizeCellValue(value));
     }
   }
 
@@ -272,12 +280,20 @@ export async function prepareUpsertPlan(
     }
   }
 
-  const sidColumnIndex = mergedHeaders.indexOf(SID_HEADER);
+  // IMPORTANT: Search SID_HEADER only in existingHeaders (columns already present in the sheet grid)
+  const existingSidColIndex = hasExistingHeaders
+    ? existingHeaders.indexOf(SID_HEADER)
+    : -1;
   let matchedRowNumber: number | null = null;
   let totalExistingRows = 0;
+  const existingSidRows: Array<[string, number]> = [];
 
-  if (hasExistingHeaders && sidColumnIndex >= 0) {
-    const sidColLetter = columnIndexToLetter(sidColumnIndex);
+  if (
+    hasExistingHeaders &&
+    existingSidColIndex >= 0 &&
+    existingSidColIndex < targetSheet.columnCount
+  ) {
+    const sidColLetter = columnIndexToLetter(existingSidColIndex);
     const colRange = encodeURIComponent(
       `${quoteSheetTitle(targetSheet.title)}!${sidColLetter}:${sidColLetter}`
     );
@@ -287,7 +303,6 @@ export async function prepareUpsertPlan(
     );
 
     const colValues = colResp.values ?? [];
-    // Also check column A in case existing rows have empty SID
     const colARange = encodeURIComponent(
       `${quoteSheetTitle(targetSheet.title)}!A:A`
     );
@@ -301,9 +316,11 @@ export async function prepareUpsertPlan(
 
     for (let i = 1; i < colValues.length; i++) {
       const cellSid = String(colValues[i]?.[0] ?? '').trim();
-      if (cellSid && cellSid === payload.sid) {
-        matchedRowNumber = i + 1;
-        break;
+      if (cellSid) {
+        existingSidRows.push([cellSid, i + 1]);
+        if (cellSid === payload.sid && matchedRowNumber === null) {
+          matchedRowNumber = i + 1;
+        }
       }
     }
   } else if (hasExistingHeaders) {
@@ -342,6 +359,7 @@ export async function prepareUpsertPlan(
     isNewHeaderInit: !hasExistingHeaders,
     rowValues,
     totalExistingRows,
+    existingSidRows,
     payload,
     savedAtLabel,
   };
@@ -445,7 +463,7 @@ export async function executeUpsertPlan(
     {
       method: 'POST',
       body: JSON.stringify({
-        valueInputOption: 'USER_ENTERED',
+        valueInputOption: 'RAW',
         data: valueUpdates,
       }),
     }
@@ -558,28 +576,7 @@ export async function upsertPayloadAuto(
     );
     const res = await executeUpsertPlan(accessToken, plan);
 
-    // Populate SID -> row cache by reading SID column once if sheet had prior rows
-    const sidToRow = new Map<string, number>();
-    const sidColIdx = plan.mergedHeaders.indexOf(SID_HEADER);
-    if (plan.totalExistingRows > 0 && sidColIdx >= 0) {
-      try {
-        const sidLetter = columnIndexToLetter(sidColIdx);
-        const colRange = encodeURIComponent(
-          `${quoteSheetTitle(plan.sheetTitle)}!${sidLetter}:${sidLetter}`
-        );
-        const colResp = await fetchGoogleJson<{ values?: string[][] }>(
-          `${SHEETS_API}/${encodeURIComponent(spreadsheetId)}/values/${colRange}`,
-          accessToken
-        );
-        const rows = colResp.values ?? [];
-        for (let i = 1; i < rows.length; i++) {
-          const cellSid = String(rows[i]?.[0] ?? '').trim();
-          if (cellSid) sidToRow.set(cellSid, i + 1);
-        }
-      } catch {
-        // Non-fatal: still record current row below
-      }
-    }
+    const sidToRow = new Map<string, number>(plan.existingSidRows);
     if (payload.sid) {
       sidToRow.set(payload.sid, res.rowNumber);
     }
@@ -695,7 +692,7 @@ export async function upsertPayloadAuto(
       {
         method: 'POST',
         body: JSON.stringify({
-          valueInputOption: 'USER_ENTERED',
+          valueInputOption: 'RAW',
           data: valueUpdates,
         }),
       }
@@ -731,4 +728,32 @@ export async function upsertPayloadAuto(
     }
     throw err;
   }
+}
+
+export async function fetchSheetPreview(
+  accessToken: string,
+  spreadsheetId: string,
+  sheetTitle: string,
+  maxRows = 100
+): Promise<{ headers: string[]; rows: string[][] }> {
+  const safeMaxRows = Math.max(2, Math.min(maxRows, 200));
+  const range = encodeURIComponent(
+    `${quoteSheetTitle(sheetTitle)}!1:${safeMaxRows}`
+  );
+  const resp = await fetchGoogleJson<{ values?: string[][] }>(
+    `${SHEETS_API}/${encodeURIComponent(spreadsheetId)}/values/${range}`,
+    accessToken
+  );
+
+  const values = resp.values ?? [];
+  if (values.length === 0) {
+    return { headers: [], rows: [] };
+  }
+
+  const headers = values[0].map((cell) => String(cell ?? ''));
+  const rows = values.slice(1).map((row) =>
+    headers.map((_, idx) => String(row[idx] ?? ''))
+  );
+
+  return { headers, rows };
 }

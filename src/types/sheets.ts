@@ -54,6 +54,7 @@ export interface UpsertPlan {
   isNewHeaderInit: boolean;
   rowValues: (string | number)[];
   totalExistingRows: number;
+  existingSidRows: Array<[string, number]>;
   payload: FormPayload;
   savedAtLabel: string;
 }
@@ -67,4 +68,11 @@ export interface SyncRecord {
   sheetTitle: string;
   profileName: string;
   sid: string;
+}
+
+export interface SyncLogEntry {
+  id: string;
+  timestamp: string;
+  status: 'success' | 'error';
+  message: string;
 }
