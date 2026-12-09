@@ -14,8 +14,11 @@ import {
   executeUpsertPlan,
   getSpreadsheetMetadata,
   GoogleApiError,
+  hasMeaningfulPayloadData,
+  invalidateSheetCache,
   listAppSpreadsheets,
   prepareUpsertPlan,
+  upsertPayloadAuto,
 } from './services/sheetsService';
 import type {
   DriveSpreadsheetFile,
@@ -36,6 +39,7 @@ import {
 
 const ORIGINAL_HTML_URL = '/assets/aistudio/Index_f88e0bfb.html';
 const TARGET_STORAGE_KEY = 'kttv27_sheet_target';
+const SYNC_QUEUE_STORAGE_KEY = 'kttv27_sync_queue';
 
 interface SavedTargetRef {
   spreadsheetId: string;
@@ -84,6 +88,39 @@ function saveTargetRef(target: SavedTargetRef | null): void {
   }
 }
 
+function loadSyncQueue(): Record<string, FormPayload> {
+  try {
+    const raw = localStorage.getItem(SYNC_QUEUE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, FormPayload>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSyncQueue(queue: Record<string, FormPayload>): void {
+  try {
+    const keys = Object.keys(queue);
+    if (keys.length === 0) {
+      localStorage.removeItem(SYNC_QUEUE_STORAGE_KEY);
+      return;
+    }
+    // Keep at most 25 most recent sessions
+    if (keys.length > 25) {
+      keys
+        .sort((a, b) => (queue[a]?.seq || 0) - (queue[b]?.seq || 0))
+        .slice(0, keys.length - 25)
+        .forEach((oldKey) => {
+          delete queue[oldKey];
+        });
+    }
+    localStorage.setItem(SYNC_QUEUE_STORAGE_KEY, JSON.stringify(queue));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function readProfileFromIframeDoc(doc: Document): {
   name: string;
   dob: string;
@@ -110,6 +147,14 @@ export default function App() {
   const cleanupIframeListenersRef = useRef<(() => void) | null>(null);
   const adminTapTimestampsRef = useRef<number[]>([]);
 
+  // Live refs for single-flight automatic sync queue
+  const accessTokenRef = useRef<string | null>(getAccessToken());
+  const selectedSpreadsheetRef = useRef<SpreadsheetMetadata | null>(null);
+  const selectedSheetTitleRef = useRef<string>('');
+  const autoSyncEnabledRef = useRef<boolean>(false);
+  const isDrainingRef = useRef<boolean>(false);
+  const drainAgainRef = useRef<boolean>(false);
+
   const [user, setUser] = useState<User | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(() =>
     getAccessToken()
@@ -122,6 +167,13 @@ export default function App() {
   const [selectedSpreadsheet, setSelectedSpreadsheet] =
     useState<SpreadsheetMetadata | null>(null);
   const [selectedSheetTitle, setSelectedSheetTitle] = useState<string>('');
+
+  // Auto-sync state (enabled only after explicit admin confirmation for the active Sheet)
+  const [autoSyncEnabled, setAutoSyncEnabled] = useState(false);
+  const [isAutoSyncing, setIsAutoSyncing] = useState(false);
+  const [queuedCount, setQueuedCount] = useState(
+    () => Object.keys(loadSyncQueue()).length
+  );
 
   // Hidden admin panel state (kept invisible to students)
   const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(() => {
@@ -149,7 +201,9 @@ export default function App() {
     phone: '',
   });
 
-  const [hasUnsyncedChanges, setHasUnsyncedChanges] = useState(false);
+  const [hasUnsyncedChanges, setHasUnsyncedChanges] = useState(
+    () => Object.keys(loadSyncQueue()).length > 0
+  );
   const [lastSync, setLastSync] = useState<SyncRecord | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successBanner, setSuccessBanner] = useState<{
@@ -157,10 +211,29 @@ export default function App() {
     url: string;
   } | null>(null);
 
+  // Keep refs synchronized with latest state
+  useEffect(() => {
+    accessTokenRef.current = accessToken;
+  }, [accessToken]);
+
+  useEffect(() => {
+    selectedSpreadsheetRef.current = selectedSpreadsheet;
+  }, [selectedSpreadsheet]);
+
+  useEffect(() => {
+    selectedSheetTitleRef.current = selectedSheetTitle;
+  }, [selectedSheetTitle]);
+
+  useEffect(() => {
+    autoSyncEnabledRef.current = autoSyncEnabled;
+  }, [autoSyncEnabled]);
+
   const handleApiError = useCallback((err: unknown, fallback: string) => {
     if (err instanceof GoogleApiError) {
       if (err.status === 401) {
         clearAccessToken();
+        setAutoSyncEnabled(false);
+        autoSyncEnabledRef.current = false;
         setErrorMessage(
           'Phiên kết nối Google Drive đã hết hạn. Vui lòng nhấn "Kết nối lại Google Drive" để tiếp tục.'
         );
@@ -177,6 +250,124 @@ export default function App() {
     }
     setErrorMessage(err instanceof Error ? err.message : fallback);
   }, []);
+
+  // Serialized single-flight queue drainer for automatic Drive sync
+  const drainSyncQueue = useCallback(async () => {
+    if (
+      !autoSyncEnabledRef.current ||
+      !accessTokenRef.current ||
+      !selectedSpreadsheetRef.current
+    ) {
+      return;
+    }
+
+    if (isDrainingRef.current) {
+      drainAgainRef.current = true;
+      return;
+    }
+
+    isDrainingRef.current = true;
+    setIsAutoSyncing(true);
+
+    try {
+      const queue = loadSyncQueue();
+      const sids = Object.keys(queue);
+
+      for (const sid of sids) {
+        const token = accessTokenRef.current;
+        const sheet = selectedSpreadsheetRef.current;
+        const tabTitle = selectedSheetTitleRef.current;
+
+        if (!autoSyncEnabledRef.current || !token || !sheet) {
+          break;
+        }
+
+        const payload = queue[sid];
+        if (!payload || !hasMeaningfulPayloadData(payload)) {
+          const latestQueue = loadSyncQueue();
+          delete latestQueue[sid];
+          saveSyncQueue(latestQueue);
+          setQueuedCount(Object.keys(latestQueue).length);
+          continue;
+        }
+
+        const result = await upsertPayloadAuto(
+          token,
+          sheet.spreadsheetId,
+          tabTitle,
+          payload
+        );
+
+        // Remove from queue only if no newer payload arrived for this SID during upload
+        const latestQueue = loadSyncQueue();
+        if (latestQueue[sid] && (latestQueue[sid].seq || 0) <= (payload.seq || 0)) {
+          delete latestQueue[sid];
+          saveSyncQueue(latestQueue);
+        }
+
+        const remainingCount = Object.keys(latestQueue).length;
+        setQueuedCount(remainingCount);
+        setHasUnsyncedChanges(remainingCount > 0);
+        setLastSync({
+          timestamp: result.timestamp,
+          action: result.action,
+          rowNumber: result.rowNumber,
+          columnCount: result.columnCount,
+          spreadsheetTitle: result.spreadsheetTitle,
+          sheetTitle: result.sheetTitle,
+          profileName: payload.profile?.name || 'Học viên',
+          sid: payload.sid,
+        });
+      }
+    } catch (err) {
+      handleApiError(err, 'Không thể tự động đổ dữ liệu vào Google Sheet.');
+    } finally {
+      isDrainingRef.current = false;
+      setIsAutoSyncing(false);
+
+      if (drainAgainRef.current) {
+        drainAgainRef.current = false;
+        if (
+          autoSyncEnabledRef.current &&
+          accessTokenRef.current &&
+          selectedSpreadsheetRef.current
+        ) {
+          void drainSyncQueue();
+        }
+      }
+    }
+  }, [handleApiError]);
+
+  const stagePayloadForSync = useCallback(
+    (payload: FormPayload) => {
+      latestPayloadRef.current = payload;
+      if (!hasMeaningfulPayloadData(payload)) {
+        return;
+      }
+
+      const sid = payload.sid || `sid_${Date.now()}`;
+      const normalized: FormPayload = {
+        ...payload,
+        sid,
+        seq: payload.seq || Date.now(),
+      };
+
+      const queue = loadSyncQueue();
+      queue[sid] = normalized;
+      saveSyncQueue(queue);
+      setQueuedCount(Object.keys(queue).length);
+      setHasUnsyncedChanges(true);
+
+      if (
+        autoSyncEnabledRef.current &&
+        accessTokenRef.current &&
+        selectedSpreadsheetRef.current
+      ) {
+        void drainSyncQueue();
+      }
+    },
+    [drainSyncQueue]
+  );
 
   // Hidden keyboard shortcut (Ctrl+Shift+G / Cmd+Shift+G) to open organizer Google Sheets panel
   useEffect(() => {
@@ -206,10 +397,18 @@ export default function App() {
         setSelectedSpreadsheet(null);
         setSelectedSheetTitle('');
         setDriveFiles([]);
+        setAutoSyncEnabled(false);
+        autoSyncEnabledRef.current = false;
+        invalidateSheetCache();
       }
     });
     const unsubToken = subscribeAccessToken((token) => {
       setAccessToken(token);
+      accessTokenRef.current = token;
+      if (!token) {
+        setAutoSyncEnabled(false);
+        autoSyncEnabledRef.current = false;
+      }
     });
     return () => {
       unsubAuth();
@@ -228,8 +427,14 @@ export default function App() {
         metadata.sheets.find((s) => s.title === preferredTab)?.title ??
         metadata.sheets[0]?.title ??
         '';
+      invalidateSheetCache();
       setSelectedSpreadsheet(metadata);
+      selectedSpreadsheetRef.current = metadata;
       setSelectedSheetTitle(chosenTab);
+      selectedSheetTitleRef.current = chosenTab;
+      // Switching sheets requires re-confirming auto-sync for the newly selected target
+      setAutoSyncEnabled(false);
+      autoSyncEnabledRef.current = false;
       saveTargetRef({
         spreadsheetId: metadata.spreadsheetId,
         sheetTitle: chosenTab,
@@ -285,7 +490,7 @@ export default function App() {
     }
   }, [user, accessToken, refreshDriveFiles]);
 
-  // Auto-dismiss success banner
+  // Auto-dismiss manual admin success banner
   useEffect(() => {
     if (!successBanner) return;
     const timer = window.setTimeout(() => setSuccessBanner(null), 9000);
@@ -315,8 +520,7 @@ export default function App() {
           return createRunner(onSuccess);
         },
         saveData(incomingPayload: FormPayload) {
-          latestPayloadRef.current = incomingPayload;
-          setHasUnsyncedChanges(true);
+          stagePayloadForSync(incomingPayload);
           if (onSuccess) {
             onSuccess({ ok: true });
           }
@@ -388,9 +592,9 @@ export default function App() {
     } catch (err) {
       console.warn('Could not attach iframe bridge:', err);
     }
-  }, []);
+  }, [stagePayloadForSync]);
 
-  // Write the 4 required registration fields straight into Tab Tài chính (#t1) and enter the program
+  // Write the 4 required registration fields straight into Tab Tài chính (#t1), enter program, and auto-sync to Drive Sheet
   const handleRegistrationSubmit = useCallback(
     (profile: RegistrationProfileInput) => {
       const iframe = iframeRef.current;
@@ -429,11 +633,13 @@ export default function App() {
           win.calc();
         }
         if (typeof win.payload === 'function') {
-          latestPayloadRef.current = win.payload();
-          setHasUnsyncedChanges(true);
+          const freshPayload = win.payload();
+          if (freshPayload && typeof freshPayload === 'object') {
+            stagePayloadForSync(freshPayload);
+          }
         }
 
-        // Open the "Hồ sơ học viên" accordion in Tab Tài chính so the linked fields are immediately visible
+        // Open the "Hồ sơ học viên" accordion in Tab Tài chính so linked fields are immediately visible
         const profileSection = fTen?.closest('section.acc');
         if (profileSection) {
           profileSection.classList.add('open');
@@ -441,14 +647,14 @@ export default function App() {
           heading?.setAttribute('aria-expanded', 'true');
         }
 
-        // Enter program (same action as #go/#go2 inside the untouched HTML)
+        // Enter program (same action as #go/#go2 inside untouched HTML)
         doc.body.classList.add('in');
         win.scrollTo(0, 0);
       }
 
       setIsGateOpen(false);
     },
-    []
+    [stagePayloadForSync]
   );
 
   const readCurrentPayloadFromIframe = useCallback((): FormPayload | null => {
@@ -467,6 +673,13 @@ export default function App() {
 
     if (latestPayloadRef.current) {
       return latestPayloadRef.current;
+    }
+
+    const queue = loadSyncQueue();
+    const queuedEntries = Object.values(queue);
+    if (queuedEntries.length > 0) {
+      queuedEntries.sort((a, b) => (b.seq || 0) - (a.seq || 0));
+      return queuedEntries[0];
     }
 
     try {
@@ -516,6 +729,9 @@ export default function App() {
     setErrorMessage(null);
     setPendingPlan(null);
     setIsSheetManagerOpen(false);
+    setAutoSyncEnabled(false);
+    autoSyncEnabledRef.current = false;
+    invalidateSheetCache();
     try {
       await signOutGoogle();
     } catch (err) {
@@ -534,7 +750,11 @@ export default function App() {
   };
 
   const handleSelectTab = (tabTitle: string) => {
+    invalidateSheetCache();
     setSelectedSheetTitle(tabTitle);
+    selectedSheetTitleRef.current = tabTitle;
+    setAutoSyncEnabled(false);
+    autoSyncEnabledRef.current = false;
     if (selectedSpreadsheet) {
       saveTargetRef({
         spreadsheetId: selectedSpreadsheet.spreadsheetId,
@@ -553,8 +773,13 @@ export default function App() {
       tabTitle
     );
     const firstTab = created.sheets[0]?.title ?? tabTitle;
+    invalidateSheetCache();
     setSelectedSpreadsheet(created);
+    selectedSpreadsheetRef.current = created;
     setSelectedSheetTitle(firstTab);
+    selectedSheetTitleRef.current = firstTab;
+    setAutoSyncEnabled(false);
+    autoSyncEnabledRef.current = false;
     saveTargetRef({
       spreadsheetId: created.spreadsheetId,
       sheetTitle: firstTab,
@@ -564,6 +789,27 @@ export default function App() {
       url: created.spreadsheetUrl,
     });
     void refreshDriveFiles(accessToken, false);
+  };
+
+  // Explicit admin confirmation to enable real-time automatic sync on registration & data input
+  const handleConfirmEnableAutoSync = () => {
+    if (!accessToken || !selectedSpreadsheet) return;
+    setErrorMessage(null);
+    setAutoSyncEnabled(true);
+    autoSyncEnabledRef.current = true;
+
+    // Also stage the current live form payload if meaningful and flush everything queued
+    const live = readCurrentPayloadFromIframe();
+    if (live && hasMeaningfulPayloadData(live)) {
+      stagePayloadForSync(live);
+    } else {
+      void drainSyncQueue();
+    }
+  };
+
+  const handleDisableAutoSync = () => {
+    setAutoSyncEnabled(false);
+    autoSyncEnabledRef.current = false;
   };
 
   const handleRequestSync = async () => {
@@ -613,7 +859,18 @@ export default function App() {
     setErrorMessage(null);
     try {
       const result = await executeUpsertPlan(accessToken, pendingPlan);
-      setHasUnsyncedChanges(false);
+      invalidateSheetCache(pendingPlan.spreadsheetId, pendingPlan.sheetTitle);
+
+      // Remove synced SID from local queue
+      const queue = loadSyncQueue();
+      if (pendingPlan.payload.sid && queue[pendingPlan.payload.sid]) {
+        delete queue[pendingPlan.payload.sid];
+        saveSyncQueue(queue);
+      }
+      const remaining = Object.keys(queue).length;
+      setQueuedCount(remaining);
+      setHasUnsyncedChanges(remaining > 0);
+
       setLastSync({
         timestamp: result.timestamp,
         action: result.action,
@@ -677,6 +934,9 @@ export default function App() {
         hasAccessToken={Boolean(accessToken)}
         isAuthenticating={isAuthenticating}
         isPreparingSync={isPreparingSync}
+        isAutoSyncing={isAutoSyncing}
+        autoSyncEnabled={autoSyncEnabled}
+        queuedCount={queuedCount}
         selectedSpreadsheet={selectedSpreadsheet}
         selectedSheetTitle={selectedSheetTitle}
         hasUnsyncedChanges={hasUnsyncedChanges}
@@ -687,6 +947,8 @@ export default function App() {
         onSignOut={handleSignOut}
         onOpenSheetManager={() => setIsSheetManagerOpen(true)}
         onRequestSync={handleRequestSync}
+        onConfirmEnableAutoSync={handleConfirmEnableAutoSync}
+        onDisableAutoSync={handleDisableAutoSync}
         onDismissError={() => setErrorMessage(null)}
       />
 

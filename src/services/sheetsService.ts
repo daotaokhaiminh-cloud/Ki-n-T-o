@@ -458,3 +458,277 @@ export async function executeUpsertPlan(
     timestamp: plan.savedAtLabel,
   };
 }
+
+interface SheetRuntimeCache {
+  spreadsheetTitle: string;
+  spreadsheetUrl: string;
+  sheetId: number;
+  sheetTitle: string;
+  rowCount: number;
+  columnCount: number;
+  headers: string[];
+  sidToRow: Map<string, number>;
+  nextAppendRow: number;
+}
+
+const sheetCacheMap = new Map<string, SheetRuntimeCache>();
+
+function getCacheKey(spreadsheetId: string, sheetTitle: string): string {
+  return `${spreadsheetId}::${sheetTitle}`;
+}
+
+export function invalidateSheetCache(
+  spreadsheetId?: string,
+  sheetTitle?: string
+): void {
+  if (!spreadsheetId) {
+    sheetCacheMap.clear();
+    return;
+  }
+  if (sheetTitle) {
+    sheetCacheMap.delete(getCacheKey(spreadsheetId, sheetTitle));
+    return;
+  }
+  for (const key of sheetCacheMap.keys()) {
+    if (key.startsWith(`${spreadsheetId}::`)) {
+      sheetCacheMap.delete(key);
+    }
+  }
+}
+
+export function hasMeaningfulPayloadData(payload: FormPayload): boolean {
+  if (!payload) return false;
+  if (
+    payload.profile?.name?.trim() ||
+    payload.profile?.dob?.trim() ||
+    payload.profile?.phone?.trim()
+  ) {
+    return true;
+  }
+
+  if (payload.fields && typeof payload.fields === 'object') {
+    for (const [key, value] of Object.entries(payload.fields)) {
+      if (key.startsWith('TÓM TẮT |')) continue;
+      if (typeof value === 'number' && value > 0) return true;
+      if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (
+          trimmed !== '' &&
+          trimmed !== '0' &&
+          trimmed !== '5' &&
+          trimmed !== 'Nam' &&
+          trimmed !== 'Có' &&
+          trimmed !== 'Không'
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+export async function upsertPayloadAuto(
+  accessToken: string,
+  spreadsheetId: string,
+  preferredSheetTitle: string | undefined,
+  payload: FormPayload
+): Promise<{
+  action: 'append' | 'update';
+  rowNumber: number;
+  columnCount: number;
+  timestamp: string;
+  spreadsheetTitle: string;
+  spreadsheetUrl: string;
+  sheetTitle: string;
+}> {
+  const initialCacheKey = preferredSheetTitle
+    ? getCacheKey(spreadsheetId, preferredSheetTitle)
+    : null;
+  const cached = initialCacheKey ? sheetCacheMap.get(initialCacheKey) : undefined;
+
+  // Cold path: inspect spreadsheet & populate in-memory row/header index
+  if (!cached) {
+    const plan = await prepareUpsertPlan(
+      accessToken,
+      spreadsheetId,
+      preferredSheetTitle,
+      payload
+    );
+    const res = await executeUpsertPlan(accessToken, plan);
+
+    // Populate SID -> row cache by reading SID column once if sheet had prior rows
+    const sidToRow = new Map<string, number>();
+    const sidColIdx = plan.mergedHeaders.indexOf(SID_HEADER);
+    if (plan.totalExistingRows > 0 && sidColIdx >= 0) {
+      try {
+        const sidLetter = columnIndexToLetter(sidColIdx);
+        const colRange = encodeURIComponent(
+          `${quoteSheetTitle(plan.sheetTitle)}!${sidLetter}:${sidLetter}`
+        );
+        const colResp = await fetchGoogleJson<{ values?: string[][] }>(
+          `${SHEETS_API}/${encodeURIComponent(spreadsheetId)}/values/${colRange}`,
+          accessToken
+        );
+        const rows = colResp.values ?? [];
+        for (let i = 1; i < rows.length; i++) {
+          const cellSid = String(rows[i]?.[0] ?? '').trim();
+          if (cellSid) sidToRow.set(cellSid, i + 1);
+        }
+      } catch {
+        // Non-fatal: still record current row below
+      }
+    }
+    if (payload.sid) {
+      sidToRow.set(payload.sid, res.rowNumber);
+    }
+
+    const nextAppendRow = Math.max(
+      plan.totalExistingRows + 2,
+      res.rowNumber + 1
+    );
+
+    sheetCacheMap.set(getCacheKey(plan.spreadsheetId, plan.sheetTitle), {
+      spreadsheetTitle: plan.spreadsheetTitle,
+      spreadsheetUrl: plan.spreadsheetUrl,
+      sheetId: plan.sheetId,
+      sheetTitle: plan.sheetTitle,
+      rowCount: Math.max(plan.currentRowCount, res.rowNumber + 50),
+      columnCount: Math.max(plan.currentColumnCount, plan.mergedHeaders.length + 10),
+      headers: [...plan.mergedHeaders],
+      sidToRow,
+      nextAppendRow,
+    });
+
+    return {
+      ...res,
+      spreadsheetTitle: plan.spreadsheetTitle,
+      spreadsheetUrl: plan.spreadsheetUrl,
+      sheetTitle: plan.sheetTitle,
+    };
+  }
+
+  // Warm fast-path: single write request for same SID with no structural changes
+  const savedAtLabel = formatVietnamTimestamp();
+  const payloadMap = buildPayloadColumnMap(payload, savedAtLabel);
+
+  const mergedHeaders = [...cached.headers];
+  const headerSet = new Set(mergedHeaders);
+  let headersChanged = false;
+  for (const key of payloadMap.keys()) {
+    if (!headerSet.has(key)) {
+      mergedHeaders.push(key);
+      headerSet.add(key);
+      headersChanged = true;
+    }
+  }
+
+  const existingRow = payload.sid ? cached.sidToRow.get(payload.sid) : undefined;
+  const action: 'append' | 'update' = existingRow ? 'update' : 'append';
+  const targetRowNumber = existingRow ?? cached.nextAppendRow;
+
+  const rowValues = mergedHeaders.map((header) => {
+    const val = payloadMap.get(header);
+    return val !== undefined ? val : '';
+  });
+
+  try {
+    const neededCols = mergedHeaders.length;
+    if (neededCols > cached.columnCount || targetRowNumber > cached.rowCount) {
+      const nextColCount = Math.max(cached.columnCount, neededCols + 10);
+      const nextRowCount = Math.max(cached.rowCount, targetRowNumber + 50);
+      await fetchGoogleJson(
+        `${SHEETS_API}/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
+        accessToken,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            requests: [
+              {
+                updateSheetProperties: {
+                  properties: {
+                    sheetId: cached.sheetId,
+                    gridProperties: {
+                      columnCount: nextColCount,
+                      rowCount: nextRowCount,
+                      frozenRowCount: 1,
+                    },
+                  },
+                  fields:
+                    'gridProperties.columnCount,gridProperties.rowCount,gridProperties.frozenRowCount',
+                },
+              },
+            ],
+          }),
+        }
+      );
+      cached.columnCount = nextColCount;
+      cached.rowCount = nextRowCount;
+    }
+
+    const endColLetter = columnIndexToLetter(neededCols - 1);
+    const quotedTitle = quoteSheetTitle(cached.sheetTitle);
+    const valueUpdates: Array<{
+      range: string;
+      majorDimension: 'ROWS';
+      values: Array<Array<string | number>>;
+    }> = [];
+
+    if (headersChanged) {
+      valueUpdates.push({
+        range: `${quotedTitle}!A1:${endColLetter}1`,
+        majorDimension: 'ROWS',
+        values: [mergedHeaders],
+      });
+    }
+
+    valueUpdates.push({
+      range: `${quotedTitle}!A${targetRowNumber}:${endColLetter}${targetRowNumber}`,
+      majorDimension: 'ROWS',
+      values: [rowValues],
+    });
+
+    await fetchGoogleJson(
+      `${SHEETS_API}/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          valueInputOption: 'USER_ENTERED',
+          data: valueUpdates,
+        }),
+      }
+    );
+
+    cached.headers = mergedHeaders;
+    if (payload.sid) {
+      cached.sidToRow.set(payload.sid, targetRowNumber);
+    }
+    if (action === 'append') {
+      cached.nextAppendRow = Math.max(cached.nextAppendRow, targetRowNumber + 1);
+    }
+
+    return {
+      action,
+      rowNumber: targetRowNumber,
+      columnCount: neededCols,
+      timestamp: savedAtLabel,
+      spreadsheetTitle: cached.spreadsheetTitle,
+      spreadsheetUrl: cached.spreadsheetUrl,
+      sheetTitle: cached.sheetTitle,
+    };
+  } catch (err) {
+    // If cache went stale (e.g., sheet tab renamed/cleared), clear cache and retry once on cold path
+    if (err instanceof GoogleApiError && err.status === 400) {
+      invalidateSheetCache(spreadsheetId, cached.sheetTitle);
+      return upsertPayloadAuto(
+        accessToken,
+        spreadsheetId,
+        preferredSheetTitle,
+        payload
+      );
+    }
+    throw err;
+  }
+}
