@@ -35,6 +35,7 @@ import {
   deriveStablePersonSid,
   fetchServerSubmissions,
   getWebhookConfig,
+  isDirectIntakeAvailable,
   markServerSubmissionsSynced,
   sendBeaconPayload,
   submitPayloadToServer,
@@ -70,6 +71,7 @@ const SERVER_RETRY_STORAGE_KEY = 'kttv27_server_retry';
 const SAVED_HISTORY_STORAGE_KEY = 'kttv27_saved_history';
 const DEFAULT_SHEET_TITLE = 'Kiến Tạo Thịnh Vượng 2027 - Dữ liệu học viên';
 const DEFAULT_TAB_TITLE = 'DuLieu_KTTV2027';
+const OWNER_ADMIN_EMAIL = 'daotaokhaiminh@gmail.com';
 
 interface SavedTargetRef {
   spreadsheetId: string;
@@ -1172,6 +1174,58 @@ export default function App() {
     }
   };
 
+  // Verified Google Sheet Owner Admin unlock (used automatically when opened via a static Share URL without Express /api/*)
+  const handleGoogleOwnerAdminUnlock = useCallback(async () => {
+    setErrorMessage(null);
+    let authUser = user;
+    let token = accessTokenRef.current;
+
+    if (!authUser || !token) {
+      const authResult = await signInWithGoogle({ forceAccountSelect: true });
+      authUser = authResult.user;
+      token = authResult.accessToken;
+    }
+
+    const signedInEmail = (authUser?.email ?? '').trim().toLowerCase();
+    if (!authUser?.emailVerified || signedInEmail !== OWNER_ADMIN_EMAIL) {
+      await signOutGoogle().catch(() => {});
+      throw new Error(
+        'Chỉ tài khoản Google chủ sở hữu Google Sheet mới có quyền mở khu vực Admin.'
+      );
+    }
+
+    try {
+      const saved = loadSavedTarget();
+      await connectSpreadsheetById(token, FIXED_SPREADSHEET_ID, saved.sheetTitle);
+      void refreshDriveFiles(token);
+      setIsAdminPasswordOpen(false);
+      setIsAdminUnlocked(true);
+      setActiveView('sheet');
+      if (isDirectIntakeAvailable()) {
+        setWebhookStatus((prev) =>
+          prev ?? {
+            configured: true,
+            source: 'default',
+            maskedUrl: 'https://script.google.com/macros/s/…/exec',
+            lastSuccessAt: null,
+            lastError: null,
+          }
+        );
+      }
+    } catch (err) {
+      if (
+        err instanceof GoogleApiError &&
+        (err.status === 401 || err.status === 403 || err.status === 404)
+      ) {
+        clearAccessToken();
+        throw new Error(
+          'Tài khoản Google này không có quyền chỉnh sửa Google Sheet quản trị.'
+        );
+      }
+      throw err;
+    }
+  }, [user, connectSpreadsheetById, refreshDriveFiles]);
+
   // Lock Admin UI back to normal user mode WITHOUT clearing adminToken or Drive accessToken,
   // so background auto-sync from server -> Google Sheet continues seamlessly.
   const handleLockAdmin = () => {
@@ -1527,6 +1581,7 @@ export default function App() {
       <AdminPasswordModal
         isOpen={isAdminPasswordOpen}
         onSuccess={handleAdminUnlockSuccess}
+        onGoogleOwnerUnlock={handleGoogleOwnerAdminUnlock}
         onClose={() => setIsAdminPasswordOpen(false)}
       />
 

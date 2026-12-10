@@ -60,7 +60,9 @@ export function AppsScriptSetupModal({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adminToken) {
-      setError('Phiên Admin chưa sẵn sàng.');
+      setError(
+        'Liên kết tĩnh đang chạy sẵn đường dẫn Apps Script 24/7 mặc định. Để đổi đường dẫn khác, hãy cập nhật trên bản quản trị có máy chủ.'
+      );
       return;
     }
     const trimmed = webhookUrl.trim();

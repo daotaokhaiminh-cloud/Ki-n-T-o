@@ -1,29 +1,35 @@
 import { useEffect, useRef, useState } from 'react';
 import { Eye, EyeOff, Loader2, Lock, ShieldCheck, X } from 'lucide-react';
 import {
+  ApiRequestError,
   getAdminAuthStatus,
   loginAdmin,
   setupAdminPassword,
 } from '../services/submissionApi';
+import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface AdminPasswordModalProps {
   isOpen: boolean;
   onSuccess: (adminToken: string) => void;
+  onGoogleOwnerUnlock: () => Promise<void>;
   onClose: () => void;
 }
 
 export function AdminPasswordModal({
   isOpen,
   onSuccess,
+  onGoogleOwnerUnlock,
   onClose,
 }: AdminPasswordModalProps) {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [backendAvailable, setBackendAvailable] = useState(true);
   const [isLoadingStatus, setIsLoadingStatus] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isGoogleAuthenticating, setIsGoogleAuthenticating] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -38,10 +44,12 @@ export function AdminPasswordModal({
     getAdminAuthStatus()
       .then((status) => {
         if (cancelled) return;
+        setBackendAvailable(status.backendAvailable);
         setNeedsSetup(status.needsSetup);
       })
       .catch(() => {
         if (cancelled) return;
+        setBackendAvailable(false);
         setNeedsSetup(false);
       })
       .finally(() => {
@@ -87,6 +95,14 @@ export function AdminPasswordModal({
       setConfirmPassword('');
       onSuccess(res.token);
     } catch (err) {
+      if (
+        err instanceof ApiRequestError &&
+        (err.status === 404 || err.status === 405)
+      ) {
+        setBackendAvailable(false);
+        setError(null);
+        return;
+      }
       setError(
         err instanceof Error
           ? err.message
@@ -94,6 +110,22 @@ export function AdminPasswordModal({
       );
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleGoogleLoginClick = async () => {
+    setIsGoogleAuthenticating(true);
+    setError(null);
+    try {
+      await onGoogleOwnerUnlock();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể xác thực tài khoản Google Quản trị viên.'
+      );
+    } finally {
+      setIsGoogleAuthenticating(false);
     }
   };
 
@@ -115,12 +147,18 @@ export function AdminPasswordModal({
                 id="admin-modal-title"
                 className="text-sm font-extrabold text-[#f5d062]"
               >
-                {needsSetup ? 'Thiết lập mật khẩu Admin' : 'Đăng nhập Admin'}
+                {!backendAvailable
+                  ? 'Xác thực Admin bằng Google'
+                  : needsSetup
+                    ? 'Thiết lập mật khẩu Admin'
+                    : 'Đăng nhập Admin'}
               </h2>
               <p className="text-[11px] text-[#9ec4b0]">
-                {needsSetup
-                  ? 'Tạo mật khẩu quản trị lần đầu để bảo vệ dữ liệu'
-                  : 'Nhập mật khẩu để mở tab quản trị & xem dữ liệu lưu'}
+                {!backendAvailable
+                  ? 'Đăng nhập tài khoản Google chủ sở hữu Sheet để mở Admin'
+                  : needsSetup
+                    ? 'Tạo mật khẩu quản trị lần đầu để bảo vệ dữ liệu'
+                    : 'Nhập mật khẩu để mở tab quản trị & xem dữ liệu lưu'}
               </p>
             </div>
           </div>
@@ -138,6 +176,42 @@ export function AdminPasswordModal({
           <div className="flex items-center justify-center gap-2 p-8 text-xs text-[#b9d7c6]">
             <Loader2 className="h-4 w-4 animate-spin text-[#f5d062]" />
             <span>Đang kiểm tra trạng thái Admin…</span>
+          </div>
+        ) : !backendAvailable ? (
+          <div className="space-y-4 p-5">
+            <p className="rounded-xl border border-[#1f7a57]/80 bg-[#03251a] p-3 text-xs leading-relaxed text-[#d8efe2]">
+              Link chia sẻ tĩnh không chạy máy chủ mật khẩu riêng. Bấm nút bên
+              dưới để xác thực nhanh bằng{' '}
+              <strong className="text-[#f5d062]">
+                tài khoản Google chủ sở hữu Google Sheet
+              </strong>{' '}
+              — dữ liệu học viên vẫn tự động đổ về Google Sheet 24/7.
+            </p>
+
+            {error && (
+              <p className="rounded-lg border border-red-400/50 bg-red-950/70 px-3 py-1.5 text-xs text-red-100">
+                {error}
+              </p>
+            )}
+
+            <div className="flex flex-col gap-2">
+              <GoogleSignInButton
+                onClick={handleGoogleLoginClick}
+                disabled={isGoogleAuthenticating}
+                label={
+                  isGoogleAuthenticating
+                    ? 'Đang xác thực Google…'
+                    : 'Đăng nhập Admin bằng Google'
+                }
+              />
+              <button
+                type="button"
+                onClick={onClose}
+                className="w-full rounded-xl border border-[#1f7a57] bg-[#042419] px-4 py-2 text-xs font-bold text-[#b9d7c6] transition hover:bg-[#0a4a32] hover:text-white cursor-pointer"
+              >
+                Đóng
+              </button>
+            </div>
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4 p-5">
