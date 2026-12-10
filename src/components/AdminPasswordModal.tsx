@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, Lock, ShieldCheck, X } from 'lucide-react';
-import { verifyAdminPassword } from '../utils/adminAuth';
+import { Eye, EyeOff, Loader2, Lock, ShieldCheck, X } from 'lucide-react';
+import {
+  getAdminAuthStatus,
+  loginAdmin,
+  setupAdminPassword,
+} from '../services/submissionApi';
 
 interface AdminPasswordModalProps {
   isOpen: boolean;
-  onSuccess: () => void;
+  onSuccess: (adminToken: string) => void;
   onClose: () => void;
 }
 
@@ -14,20 +18,43 @@ export function AdminPasswordModal({
   onClose,
 }: AdminPasswordModalProps) {
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [isLoadingStatus, setIsLoadingStatus] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [isChecking, setIsChecking] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      setPassword('');
-      setShowPassword(false);
-      setError(null);
-      window.setTimeout(() => {
-        inputRef.current?.focus();
-      }, 40);
-    }
+    if (!isOpen) return;
+    let cancelled = false;
+    setPassword('');
+    setConfirmPassword('');
+    setShowPassword(false);
+    setError(null);
+    setIsLoadingStatus(true);
+
+    getAdminAuthStatus()
+      .then((status) => {
+        if (cancelled) return;
+        setNeedsSetup(status.needsSetup);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setNeedsSetup(false);
+      })
+      .finally(() => {
+        if (cancelled) return;
+        setIsLoadingStatus(false);
+        window.setTimeout(() => {
+          inputRef.current?.focus();
+        }, 40);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen]);
 
   if (!isOpen) return null;
@@ -39,18 +66,34 @@ export function AdminPasswordModal({
       return;
     }
 
-    setIsChecking(true);
+    if (needsSetup) {
+      if (password.length < 6) {
+        setError('Mật khẩu Admin cần ít nhất 6 ký tự.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError('Mật khẩu nhập lại chưa khớp.');
+        return;
+      }
+    }
+
+    setIsSubmitting(true);
     setError(null);
     try {
-      const ok = await verifyAdminPassword(password);
-      if (ok) {
-        setPassword('');
-        onSuccess();
-      } else {
-        setError('Mật khẩu Admin không đúng. Vui lòng thử lại.');
-      }
+      const res = needsSetup
+        ? await setupAdminPassword(password)
+        : await loginAdmin(password);
+      setPassword('');
+      setConfirmPassword('');
+      onSuccess(res.token);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể xác thực Admin. Vui lòng thử lại.'
+      );
     } finally {
-      setIsChecking(false);
+      setIsSubmitting(false);
     }
   };
 
@@ -72,10 +115,12 @@ export function AdminPasswordModal({
                 id="admin-modal-title"
                 className="text-sm font-extrabold text-[#f5d062]"
               >
-                Đăng nhập Admin
+                {needsSetup ? 'Thiết lập mật khẩu Admin' : 'Đăng nhập Admin'}
               </h2>
               <p className="text-[11px] text-[#9ec4b0]">
-                Nhập mật khẩu để mở tab quản trị &amp; xem dữ liệu lưu
+                {needsSetup
+                  ? 'Tạo mật khẩu quản trị lần đầu để bảo vệ dữ liệu'
+                  : 'Nhập mật khẩu để mở tab quản trị & xem dữ liệu lưu'}
               </p>
             </div>
           </div>
@@ -89,66 +134,103 @@ export function AdminPasswordModal({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4 p-5">
-          <div>
-            <label
-              htmlFor="admin-password-input"
-              className="mb-1.5 block text-xs font-bold text-[#d8efe2]"
-            >
-              Mật khẩu Admin
-            </label>
-            <div className="relative">
-              <input
-                ref={inputRef}
-                id="admin-password-input"
-                type={showPassword ? 'text' : 'password'}
-                value={password}
-                onChange={(e) => {
-                  setPassword(e.target.value);
-                  if (error) setError(null);
-                }}
-                autoComplete="current-password"
-                placeholder="Nhập mật khẩu quản trị…"
-                className="w-full rounded-xl border border-[#1f7a57] bg-[#03251a] py-2.5 pr-10 pl-3.5 text-sm text-white placeholder-[#7fa893] focus:border-[#f5d062] focus:outline-none focus:ring-2 focus:ring-[#f5d062]/40"
-              />
-              <button
-                type="button"
-                onClick={() => setShowPassword((prev) => !prev)}
-                className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded-md p-1 text-[#9ec4b0] hover:text-white cursor-pointer"
-                aria-label={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
+        {isLoadingStatus ? (
+          <div className="flex items-center justify-center gap-2 p-8 text-xs text-[#b9d7c6]">
+            <Loader2 className="h-4 w-4 animate-spin text-[#f5d062]" />
+            <span>Đang kiểm tra trạng thái Admin…</span>
+          </div>
+        ) : (
+          <form onSubmit={handleSubmit} className="space-y-4 p-5">
+            <div>
+              <label
+                htmlFor="admin-password-input"
+                className="mb-1.5 block text-xs font-bold text-[#d8efe2]"
               >
-                {showPassword ? (
-                  <EyeOff className="h-4 w-4" />
-                ) : (
-                  <Eye className="h-4 w-4" />
-                )}
-              </button>
+                {needsSetup ? 'Mật khẩu Admin mới' : 'Mật khẩu Admin'}
+              </label>
+              <div className="relative">
+                <input
+                  ref={inputRef}
+                  id="admin-password-input"
+                  type={showPassword ? 'text' : 'password'}
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (error) setError(null);
+                  }}
+                  autoComplete={needsSetup ? 'new-password' : 'current-password'}
+                  placeholder="Nhập mật khẩu quản trị…"
+                  className="w-full rounded-xl border border-[#1f7a57] bg-[#03251a] py-2.5 pr-10 pl-3.5 text-sm text-white placeholder-[#7fa893] focus:border-[#f5d062] focus:outline-none focus:ring-2 focus:ring-[#f5d062]/40"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded-md p-1 text-[#9ec4b0] hover:text-white cursor-pointer"
+                  aria-label={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
+                >
+                  {showPassword ? (
+                    <EyeOff className="h-4 w-4" />
+                  ) : (
+                    <Eye className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
             </div>
+
+            {needsSetup && (
+              <div>
+                <label
+                  htmlFor="admin-password-confirm"
+                  className="mb-1.5 block text-xs font-bold text-[#d8efe2]"
+                >
+                  Nhập lại mật khẩu Admin
+                </label>
+                <input
+                  id="admin-password-confirm"
+                  type={showPassword ? 'text' : 'password'}
+                  value={confirmPassword}
+                  onChange={(e) => {
+                    setConfirmPassword(e.target.value);
+                    if (error) setError(null);
+                  }}
+                  autoComplete="new-password"
+                  placeholder="Xác nhận lại mật khẩu…"
+                  className="w-full rounded-xl border border-[#1f7a57] bg-[#03251a] px-3.5 py-2.5 text-sm text-white placeholder-[#7fa893] focus:border-[#f5d062] focus:outline-none focus:ring-2 focus:ring-[#f5d062]/40"
+                />
+              </div>
+            )}
+
             {error && (
-              <p className="mt-2 rounded-lg border border-red-400/50 bg-red-950/70 px-3 py-1.5 text-xs text-red-100">
+              <p className="rounded-lg border border-red-400/50 bg-red-950/70 px-3 py-1.5 text-xs text-red-100">
                 {error}
               </p>
             )}
-          </div>
 
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-xl border border-[#1f7a57] bg-[#042419] px-4 py-2 text-xs font-bold text-[#b9d7c6] transition hover:bg-[#0a4a32] hover:text-white cursor-pointer"
-            >
-              Hủy
-            </button>
-            <button
-              type="submit"
-              disabled={isChecking}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-linear-to-b from-[#f8dd7a] to-[#c9a227] px-4 py-2 text-xs font-extrabold text-[#06301f] shadow-md transition hover:brightness-105 disabled:opacity-60 cursor-pointer"
-            >
-              <ShieldCheck className="h-4 w-4" />
-              <span>{isChecking ? 'Đang kiểm tra…' : 'Mở Admin'}</span>
-            </button>
-          </div>
-        </form>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-xl border border-[#1f7a57] bg-[#042419] px-4 py-2 text-xs font-bold text-[#b9d7c6] transition hover:bg-[#0a4a32] hover:text-white cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-linear-to-b from-[#f8dd7a] to-[#c9a227] px-4 py-2 text-xs font-extrabold text-[#06301f] shadow-md transition hover:brightness-105 disabled:opacity-60 cursor-pointer"
+              >
+                <ShieldCheck className="h-4 w-4" />
+                <span>
+                  {isSubmitting
+                    ? 'Đang xác thực…'
+                    : needsSetup
+                      ? 'Lưu & Mở Admin'
+                      : 'Mở Admin'}
+                </span>
+              </button>
+            </div>
+          </form>
+        )}
       </div>
     </div>
   );

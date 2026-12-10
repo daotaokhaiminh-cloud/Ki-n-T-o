@@ -30,13 +30,25 @@ import {
   listAppSpreadsheets,
   upsertPayloadAuto,
 } from './services/sheetsService';
+import {
+  ApiRequestError,
+  deriveStablePersonSid,
+  fetchServerSubmissions,
+  getWebhookConfig,
+  markServerSubmissionsSynced,
+  sendBeaconPayload,
+  submitPayloadToServer,
+  type WebhookConfigStatus,
+} from './services/submissionApi';
 import type {
   DriveSpreadsheetFile,
   FormPayload,
+  ServerSubmissionRecord,
   SpreadsheetMetadata,
   SyncRecord,
 } from './types/sheets';
 import { AdminPasswordModal } from './components/AdminPasswordModal';
+import { AppsScriptSetupModal } from './components/AppsScriptSetupModal';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { LiveSheetViewer } from './components/LiveSheetViewer';
 import { SheetManagerModal } from './components/SheetManagerModal';
@@ -54,6 +66,7 @@ const FIXED_SPREADSHEET_URL =
   'https://docs.google.com/spreadsheets/d/15wawOLtIIn4JUVIYoB3jtlwkjksKQR63aeIrfkTR9dE/edit?usp=sharing';
 const TARGET_STORAGE_KEY = 'kttv27_sheet_target';
 const SYNC_QUEUE_STORAGE_KEY = 'kttv27_sync_queue';
+const SERVER_RETRY_STORAGE_KEY = 'kttv27_server_retry';
 const SAVED_HISTORY_STORAGE_KEY = 'kttv27_saved_history';
 const DEFAULT_SHEET_TITLE = 'Kiến Tạo Thịnh Vượng 2027 - Dữ liệu học viên';
 const DEFAULT_TAB_TITLE = 'DuLieu_KTTV2027';
@@ -109,9 +122,9 @@ function saveTargetRef(target: SavedTargetRef | null): void {
   }
 }
 
-function loadSyncQueue(): Record<string, FormPayload> {
+function loadRecordMap(storageKey: string): Record<string, FormPayload> {
   try {
-    const raw = localStorage.getItem(SYNC_QUEUE_STORAGE_KEY);
+    const raw = localStorage.getItem(storageKey);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, FormPayload>;
     return parsed && typeof parsed === 'object' ? parsed : {};
@@ -120,66 +133,46 @@ function loadSyncQueue(): Record<string, FormPayload> {
   }
 }
 
-function saveSyncQueue(queue: Record<string, FormPayload>): void {
+function saveRecordMap(
+  storageKey: string,
+  map: Record<string, FormPayload>,
+  maxItems = 40
+): void {
   try {
-    const keys = Object.keys(queue);
+    const keys = Object.keys(map);
     if (keys.length === 0) {
-      localStorage.removeItem(SYNC_QUEUE_STORAGE_KEY);
+      localStorage.removeItem(storageKey);
       return;
     }
-    if (keys.length > 25) {
+    if (keys.length > maxItems) {
       keys
-        .sort((a, b) => (queue[a]?.seq || 0) - (queue[b]?.seq || 0))
-        .slice(0, keys.length - 25)
+        .sort((a, b) => (map[a]?.seq || 0) - (map[b]?.seq || 0))
+        .slice(0, keys.length - maxItems)
         .forEach((oldKey) => {
-          delete queue[oldKey];
+          delete map[oldKey];
         });
     }
-    localStorage.setItem(SYNC_QUEUE_STORAGE_KEY, JSON.stringify(queue));
+    localStorage.setItem(storageKey, JSON.stringify(map));
   } catch {
     // Ignore storage errors
   }
 }
 
 function getSortedQueuedRecords(): FormPayload[] {
-  return Object.values(loadSyncQueue()).sort(
+  return Object.values(loadRecordMap(SYNC_QUEUE_STORAGE_KEY)).sort(
     (a, b) => (b.seq || 0) - (a.seq || 0)
   );
 }
 
-function loadSavedHistory(): Record<string, FormPayload> {
-  try {
-    const raw = localStorage.getItem(SAVED_HISTORY_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, FormPayload>;
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
 function recordSavedHistory(payload: FormPayload): FormPayload[] {
-  const history = loadSavedHistory();
+  const history = loadRecordMap(SAVED_HISTORY_STORAGE_KEY);
   history[payload.sid] = payload;
-  const keys = Object.keys(history);
-  if (keys.length > 50) {
-    keys
-      .sort((a, b) => (history[a]?.seq || 0) - (history[b]?.seq || 0))
-      .slice(0, keys.length - 50)
-      .forEach((oldKey) => {
-        delete history[oldKey];
-      });
-  }
-  try {
-    localStorage.setItem(SAVED_HISTORY_STORAGE_KEY, JSON.stringify(history));
-  } catch {
-    // Ignore storage errors
-  }
+  saveRecordMap(SAVED_HISTORY_STORAGE_KEY, history, 50);
   return Object.values(history).sort((a, b) => (b.seq || 0) - (a.seq || 0));
 }
 
 function getSortedSavedHistory(): FormPayload[] {
-  return Object.values(loadSavedHistory()).sort(
+  return Object.values(loadRecordMap(SAVED_HISTORY_STORAGE_KEY)).sort(
     (a, b) => (b.seq || 0) - (a.seq || 0)
   );
 }
@@ -204,19 +197,31 @@ function readProfileFromIframeDoc(doc: Document): {
   };
 }
 
+function formatIsoDobToDisplay(isoDob: string): string {
+  const parts = isoDob.split('-');
+  if (parts.length === 3) {
+    return `${parts[2]}/${parts[1]}/${parts[0]}`;
+  }
+  return isoDob;
+}
+
 export default function App() {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const cleanupIframeListenersRef = useRef<(() => void) | null>(null);
   const iframeDebounceTimerRef = useRef<number | null>(null);
+  const lastCapturedPayloadRef = useRef<FormPayload | null>(null);
 
-  // Live refs for single-flight automatic sync
+  // Live refs for single-flight automatic sync (kept in memory even after Admin locks UI)
+  const adminTokenRef = useRef<string | null>(null);
   const accessTokenRef = useRef<string | null>(getAccessToken());
   const selectedSpreadsheetRef = useRef<SpreadsheetMetadata | null>(null);
   const selectedSheetTitleRef = useRef<string>('');
   const isDrainingRef = useRef<boolean>(false);
   const drainAgainRef = useRef<boolean>(false);
+  const isFlushingServerRef = useRef<boolean>(false);
 
   const [isAdminUnlocked, setIsAdminUnlocked] = useState(false);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
   const [isAdminPasswordOpen, setIsAdminPasswordOpen] = useState(false);
 
   const [activeView, setActiveView] = useState<'program' | 'sheet'>('program');
@@ -235,9 +240,13 @@ export default function App() {
     useState<SpreadsheetMetadata | null>(null);
   const [selectedSheetTitle, setSelectedSheetTitle] = useState<string>('');
 
-  // Live Google Sheet preview state
+  // Live Google Sheet preview & Server multi-device inbox state
   const [sheetHeaders, setSheetHeaders] = useState<string[]>([]);
   const [sheetRows, setSheetRows] = useState<string[][]>([]);
+  const [serverSubmissions, setServerSubmissions] = useState<
+    ServerSubmissionRecord[]
+  >([]);
+  const [serverPendingCount, setServerPendingCount] = useState(0);
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
   const [isRunningBatchTest, setIsRunningBatchTest] = useState(false);
   const [batchTestStatus, setBatchTestStatus] = useState<string | null>(null);
@@ -252,6 +261,9 @@ export default function App() {
   const [lastSync, setLastSync] = useState<SyncRecord | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isSheetManagerOpen, setIsSheetManagerOpen] = useState(false);
+  const [webhookStatus, setWebhookStatus] =
+    useState<WebhookConfigStatus | null>(null);
+  const [isWebhookSetupOpen, setIsWebhookSetupOpen] = useState(false);
 
   // Mandatory 4-field student registration gate
   const [isGateOpen, setIsGateOpen] = useState(false);
@@ -261,6 +273,10 @@ export default function App() {
     genderIndex: '',
     phone: '',
   });
+
+  useEffect(() => {
+    adminTokenRef.current = adminToken;
+  }, [adminToken]);
 
   useEffect(() => {
     accessTokenRef.current = accessToken;
@@ -275,6 +291,13 @@ export default function App() {
   }, [selectedSheetTitle]);
 
   const handleApiError = useCallback((err: unknown, fallback: string) => {
+    if (err instanceof ApiRequestError && err.status === 401) {
+      adminTokenRef.current = null;
+      setAdminToken(null);
+      setIsAdminUnlocked(false);
+      setActiveView('program');
+      return;
+    }
     if (err instanceof GoogleApiError) {
       if (err.status === 401) {
         clearAccessToken();
@@ -295,6 +318,51 @@ export default function App() {
     setErrorMessage(err instanceof Error ? err.message : fallback);
   }, []);
 
+  // Retry flushing any locally cached student submissions to /api/submissions
+  const flushLocalServerRetryQueue = useCallback(async () => {
+    if (isFlushingServerRef.current) return;
+    isFlushingServerRef.current = true;
+    try {
+      const retryMap = loadRecordMap(SERVER_RETRY_STORAGE_KEY);
+      const sids = Object.keys(retryMap);
+      for (const sid of sids) {
+        const item = retryMap[sid];
+        if (!item) continue;
+        try {
+          await submitPayloadToServer(item);
+          const latest = loadRecordMap(SERVER_RETRY_STORAGE_KEY);
+          if (latest[sid] && (latest[sid].seq || 0) <= (item.seq || 0)) {
+            delete latest[sid];
+            saveRecordMap(SERVER_RETRY_STORAGE_KEY, latest, 40);
+          }
+        } catch {
+          // Stop retry loop until network recovers
+          break;
+        }
+      }
+    } finally {
+      isFlushingServerRef.current = false;
+    }
+  }, []);
+
+  // Fetch all multi-device submissions from backend server (Admin only)
+  const refreshServerInbox = useCallback(
+    async (tokenOverride?: string | null) => {
+      const token = tokenOverride ?? adminTokenRef.current;
+      if (!token) return null;
+      try {
+        const data = await fetchServerSubmissions(token, false);
+        setServerSubmissions(data.submissions);
+        setServerPendingCount(data.pendingCount);
+        return data;
+      } catch (err) {
+        handleApiError(err, 'Không thể tải danh sách hồ sơ từ máy chủ.');
+        return null;
+      }
+    },
+    [handleApiError]
+  );
+
   const refreshLivePreview = useCallback(
     async (
       tokenArg?: string | null,
@@ -304,6 +372,10 @@ export default function App() {
       const token = tokenArg ?? accessTokenRef.current;
       const sheet = sheetArg ?? selectedSpreadsheetRef.current;
       const tab = tabArg ?? selectedSheetTitleRef.current;
+
+      if (adminTokenRef.current) {
+        void refreshServerInbox();
+      }
       if (!token || !sheet || !tab) return;
 
       setIsLoadingPreview(true);
@@ -312,7 +384,7 @@ export default function App() {
           token,
           sheet.spreadsheetId,
           tab,
-          100
+          150
         );
         setSheetHeaders(preview.headers);
         setSheetRows(preview.rows);
@@ -322,10 +394,11 @@ export default function App() {
         setIsLoadingPreview(false);
       }
     },
-    [handleApiError]
+    [handleApiError, refreshServerInbox]
   );
 
-  // Serialized single-flight automatic writer to Google Sheets on Drive
+  // Serialized single-flight automatic writer to Google Sheets on Drive:
+  // Drains BOTH local queue AND all pending multi-device submissions from /api/admin/submissions!
   const drainSyncQueue = useCallback(async () => {
     if (!accessTokenRef.current || !selectedSpreadsheetRef.current) {
       return;
@@ -341,21 +414,21 @@ export default function App() {
     let wroteAny = false;
 
     try {
-      const queue = loadSyncQueue();
-      const sids = Object.keys(queue);
+      // 1) Drain local queue first
+      const localQueue = loadRecordMap(SYNC_QUEUE_STORAGE_KEY);
+      const localSids = Object.keys(localQueue);
 
-      for (const sid of sids) {
+      for (const sid of localSids) {
         const token = accessTokenRef.current;
         const sheet = selectedSpreadsheetRef.current;
         const tabTitle = selectedSheetTitleRef.current;
-
         if (!token || !sheet) break;
 
-        const payload = queue[sid];
+        const payload = localQueue[sid];
         if (!payload || !hasMeaningfulPayloadData(payload)) {
-          const latestQueue = loadSyncQueue();
+          const latestQueue = loadRecordMap(SYNC_QUEUE_STORAGE_KEY);
           delete latestQueue[sid];
-          saveSyncQueue(latestQueue);
+          saveRecordMap(SYNC_QUEUE_STORAGE_KEY, latestQueue, 40);
           setQueuedRecords(getSortedQueuedRecords());
           continue;
         }
@@ -368,13 +441,24 @@ export default function App() {
         );
         wroteAny = true;
 
-        const latestQueue = loadSyncQueue();
+        const latestQueue = loadRecordMap(SYNC_QUEUE_STORAGE_KEY);
         if (
           latestQueue[sid] &&
           (latestQueue[sid].seq || 0) <= (payload.seq || 0)
         ) {
           delete latestQueue[sid];
-          saveSyncQueue(latestQueue);
+          saveRecordMap(SYNC_QUEUE_STORAGE_KEY, latestQueue, 40);
+        }
+
+        if (adminTokenRef.current) {
+          await markServerSubmissionsSynced(adminTokenRef.current, [
+            {
+              sid: payload.sid,
+              seq: payload.seq,
+              rowNumber: result.rowNumber,
+              syncedAt: result.timestamp,
+            },
+          ]).catch(() => {});
         }
 
         setQueuedRecords(getSortedQueuedRecords());
@@ -388,6 +472,62 @@ export default function App() {
           profileName: payload.profile?.name || 'Học viên',
           sid: payload.sid,
         });
+      }
+
+      // 2) Drain ALL pending submissions from ALL remote users/devices via backend server
+      const aToken = adminTokenRef.current;
+      if (aToken && accessTokenRef.current && selectedSpreadsheetRef.current) {
+        const pendingData = await fetchServerSubmissions(aToken, true);
+        setServerPendingCount(pendingData.pendingCount);
+
+        const syncedBatch: Array<{
+          sid: string;
+          seq: number;
+          rowNumber: number;
+          syncedAt: string;
+        }> = [];
+
+        // Sync oldest first so sheet row order matches chronological arrival
+        const chronologicalPending = [...pendingData.submissions].reverse();
+
+        for (const rec of chronologicalPending) {
+          const token = accessTokenRef.current;
+          const sheet = selectedSpreadsheetRef.current;
+          const tabTitle = selectedSheetTitleRef.current;
+          if (!token || !sheet) break;
+
+          if (!hasMeaningfulPayloadData(rec.payload)) continue;
+
+          const result = await upsertPayloadAuto(
+            token,
+            sheet.spreadsheetId,
+            tabTitle,
+            rec.payload
+          );
+          wroteAny = true;
+
+          syncedBatch.push({
+            sid: rec.sid,
+            seq: rec.payload.seq,
+            rowNumber: result.rowNumber,
+            syncedAt: result.timestamp,
+          });
+
+          setLastSync({
+            timestamp: result.timestamp,
+            action: result.action,
+            rowNumber: result.rowNumber,
+            columnCount: result.columnCount,
+            spreadsheetTitle: result.spreadsheetTitle,
+            sheetTitle: result.sheetTitle,
+            profileName: rec.payload.profile?.name || 'Học viên',
+            sid: rec.sid,
+          });
+        }
+
+        if (syncedBatch.length > 0 && adminTokenRef.current) {
+          await markServerSubmissionsSynced(adminTokenRef.current, syncedBatch);
+        }
       }
     } catch (err) {
       handleApiError(err, 'Không thể đổ dữ liệu vào Google Sheet.');
@@ -406,22 +546,49 @@ export default function App() {
     }
   }, [handleApiError, refreshLivePreview]);
 
+  // Every user input on ANY device immediately persists to Express server AND local queue
   const stageAndSyncPayload = useCallback(
     (payload: FormPayload) => {
       if (!hasMeaningfulPayloadData(payload)) {
         return;
       }
 
-      const sid = payload.sid || `sid_${Date.now()}`;
+      const sid = deriveStablePersonSid(payload);
       const normalized: FormPayload = {
         ...payload,
         sid,
-        seq: payload.seq || Date.now(),
+        seq: Math.max(Date.now(), payload.seq || 0),
       };
 
-      const queue = loadSyncQueue();
+      lastCapturedPayloadRef.current = normalized;
+
+      // 1. Always persist immediately to backend server so Admin on ANY device receives it
+      const retryMap = loadRecordMap(SERVER_RETRY_STORAGE_KEY);
+      retryMap[sid] = normalized;
+      saveRecordMap(SERVER_RETRY_STORAGE_KEY, retryMap, 40);
+
+      void submitPayloadToServer(normalized)
+        .then(() => {
+          const latestRetry = loadRecordMap(SERVER_RETRY_STORAGE_KEY);
+          if (
+            latestRetry[sid] &&
+            (latestRetry[sid].seq || 0) <= normalized.seq
+          ) {
+            delete latestRetry[sid];
+            saveRecordMap(SERVER_RETRY_STORAGE_KEY, latestRetry, 40);
+          }
+        })
+        .catch(() => {
+          // Automatic retry after 3s handles mobile network hiccups or Cloud Run cold starts
+          window.setTimeout(() => {
+            void flushLocalServerRetryQueue();
+          }, 3000);
+        });
+
+      // 2. Also update local history + local direct-to-Sheet queue
+      const queue = loadRecordMap(SYNC_QUEUE_STORAGE_KEY);
       queue[sid] = normalized;
-      saveSyncQueue(queue);
+      saveRecordMap(SYNC_QUEUE_STORAGE_KEY, queue, 40);
       setQueuedRecords(getSortedQueuedRecords());
       setSavedLocalRecords(recordSavedHistory(normalized));
 
@@ -446,6 +613,66 @@ export default function App() {
     }
     return null;
   }, []);
+
+  // Retry server uploads on mount & whenever device reconnects, and sendBeacon on page hide/unload
+  useEffect(() => {
+    void flushLocalServerRetryQueue();
+
+    const handleOnline = () => {
+      void flushLocalServerRetryQueue();
+    };
+
+    const handlePageHideOrHidden = () => {
+      const live = readLivePayloadFromIframe() ?? lastCapturedPayloadRef.current;
+      if (live && hasMeaningfulPayloadData(live)) {
+        const normalized: FormPayload = {
+          ...live,
+          sid: deriveStablePersonSid(live),
+          seq: Math.max(Date.now(), live.seq || 0),
+        };
+        sendBeaconPayload(normalized);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        handlePageHideOrHidden();
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('pagehide', handlePageHideOrHidden);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('pagehide', handlePageHideOrHidden);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [flushLocalServerRetryQueue, readLivePayloadFromIframe]);
+
+  // Background polling while Admin session is active:
+  // Even after Admin clicks "Khóa Admin", keep auto-syncing remote student submissions to Google Sheet every 5s!
+  useEffect(() => {
+    if (!adminToken) return;
+
+    const tick = async () => {
+      if (accessTokenRef.current && selectedSpreadsheetRef.current) {
+        await drainSyncQueue();
+      } else if (isAdminUnlocked) {
+        await refreshServerInbox();
+      }
+    };
+
+    void tick();
+    const timer = window.setInterval(() => {
+      void tick();
+    }, 5000);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [adminToken, isAdminUnlocked, drainSyncQueue, refreshServerInbox]);
 
   // Clean up iframe listeners & timers on unmount
   useEffect(() => {
@@ -504,13 +731,12 @@ export default function App() {
         sheetTitle: chosenTab,
       });
 
-      // Immediately push any entered data and load live Sheet rows
+      // Immediately push any entered data + all pending multi-device submissions from server
       const live = readLivePayloadFromIframe();
       if (live && hasMeaningfulPayloadData(live)) {
         stageAndSyncPayload(live);
-      } else if (getSortedQueuedRecords().length > 0) {
-        void drainSyncQueue();
       }
+      void drainSyncQueue();
       void refreshLivePreview(token, metadata, chosenTab);
 
       return metadata;
@@ -546,20 +772,17 @@ export default function App() {
     [connectSpreadsheetById, handleApiError]
   );
 
-  const refreshDriveFiles = useCallback(
-    async (token: string) => {
-      setIsLoadingFiles(true);
-      try {
-        const files = await listAppSpreadsheets(token);
-        setDriveFiles(files);
-      } catch {
-        // Non-blocking: fixed spreadsheet connection does not depend on listing Drive files
-      } finally {
-        setIsLoadingFiles(false);
-      }
-    },
-    []
-  );
+  const refreshDriveFiles = useCallback(async (token: string) => {
+    setIsLoadingFiles(true);
+    try {
+      const files = await listAppSpreadsheets(token);
+      setDriveFiles(files);
+    } catch {
+      // Non-blocking
+    } finally {
+      setIsLoadingFiles(false);
+    }
+  }, []);
 
   // Immediately connect directly to the user's fixed Google Sheet on sign-in
   useEffect(() => {
@@ -569,19 +792,14 @@ export default function App() {
     }
   }, [user, accessToken, connectFixedSpreadsheet, refreshDriveFiles]);
 
-  // Refresh live Sheet preview whenever user switches to the "Xem Google Sheet" tab
+  // Refresh live Sheet preview whenever Admin switches to the "Xem Google Sheet" tab
   useEffect(() => {
-    if (
-      activeView === 'sheet' &&
-      accessTokenRef.current &&
-      selectedSpreadsheetRef.current &&
-      selectedSheetTitleRef.current
-    ) {
+    if (isAdminUnlocked && activeView === 'sheet') {
       void refreshLivePreview();
     }
-  }, [activeView, refreshLivePreview]);
+  }, [isAdminUnlocked, activeView, refreshLivePreview]);
 
-  // Attach runtime google.script.run bridge + direct input/change capture + mandatory 4-field gate
+  // Attach runtime google.script.run bridge + direct input/change/blur capture + mandatory 4-field gate
   const handleIframeLoad = useCallback(() => {
     cleanupIframeListenersRef.current?.();
     cleanupIframeListenersRef.current = null;
@@ -619,29 +837,46 @@ export default function App() {
         },
       };
 
-      // Direct debounced input/change capture on the untouched HTML so EVERY edit flows straight to Drive Sheet
+      const captureSnapshotNow = () => {
+        try {
+          if (typeof win.payload === 'function') {
+            const snapshot = win.payload();
+            if (snapshot && typeof snapshot === 'object') {
+              stageAndSyncPayload(snapshot);
+            }
+          }
+        } catch {
+          // Ignore transient read errors
+        }
+      };
+
       const scheduleDirectCapture = () => {
         if (iframeDebounceTimerRef.current !== null) {
           window.clearTimeout(iframeDebounceTimerRef.current);
         }
         iframeDebounceTimerRef.current = window.setTimeout(() => {
           iframeDebounceTimerRef.current = null;
-          try {
-            if (typeof win.payload === 'function') {
-              const snapshot = win.payload();
-              if (snapshot && typeof snapshot === 'object') {
-                stageAndSyncPayload(snapshot);
-              }
-            }
-          } catch {
-            // Ignore transient read errors
-          }
-        }, 1000);
+          captureSnapshotNow();
+        }, 800);
+      };
+
+      const handleBlurCapture = () => {
+        if (iframeDebounceTimerRef.current !== null) {
+          window.clearTimeout(iframeDebounceTimerRef.current);
+          iframeDebounceTimerRef.current = null;
+        }
+        captureSnapshotNow();
       };
 
       // Require 4 fields (Họ tên, Ngày sinh, Giới tính, SĐT) when clicking "Vào chương trình" (#go, #go2)
       const onDocumentClickCapture = (e: Event) => {
         const target = e.target as HTMLElement | null;
+        if (target?.closest('#demo')) {
+          window.setTimeout(() => {
+            captureSnapshotNow();
+          }, 150);
+          return;
+        }
         const enterButton = target?.closest('#go, #go2');
         if (!enterButton) return;
 
@@ -671,17 +906,22 @@ export default function App() {
             phone: profile.phone,
           });
           setIsGateOpen(true);
+        } else {
+          // Even when returning users already have all 4 fields filled, immediately sync their profile!
+          captureSnapshotNow();
         }
       };
 
       doc.addEventListener('click', onDocumentClickCapture, true);
       doc.addEventListener('input', scheduleDirectCapture);
       doc.addEventListener('change', scheduleDirectCapture);
+      doc.addEventListener('focusout', handleBlurCapture);
 
       cleanupIframeListenersRef.current = () => {
         doc.removeEventListener('click', onDocumentClickCapture, true);
         doc.removeEventListener('input', scheduleDirectCapture);
         doc.removeEventListener('change', scheduleDirectCapture);
+        doc.removeEventListener('focusout', handleBlurCapture);
       };
     } catch (err) {
       console.warn('Could not attach iframe bridge:', err);
@@ -696,12 +936,18 @@ export default function App() {
     }
   }, [handleIframeLoad]);
 
-  // Submit 4 mandatory profile fields -> link to Tab Tài chính (#t1) -> enter program -> immediately push to Drive Sheet
+  // Submit 4 mandatory profile fields -> link to Tab Tài chính (#t1) -> enter program -> immediately save to server & Sheet
   const handleRegistrationSubmit = useCallback(
     (profile: RegistrationProfileInput) => {
       const iframe = iframeRef.current;
       const win = iframe?.contentWindow as UntouchedHtmlWindow | null;
       const doc = iframe?.contentDocument;
+
+      const genderLabels = ['Nam', 'Nữ', 'Khác'];
+      const genderLabel = genderLabels[profile.genderIndex] ?? 'Nam';
+      const dobDisplay = formatIsoDobToDisplay(profile.dob);
+
+      let capturedPayload: FormPayload | null = null;
 
       if (win && doc) {
         const IframeEvent = win.Event || Event;
@@ -730,17 +976,28 @@ export default function App() {
           fSdt.dispatchEvent(new IframeEvent('change', { bubbles: true }));
         }
 
-        if (typeof win.calc === 'function') {
-          win.calc();
-        }
-        if (typeof win.payload === 'function') {
-          const fresh = win.payload();
-          if (fresh && typeof fresh === 'object') {
-            stageAndSyncPayload(fresh);
+        try {
+          if (typeof win.calc === 'function') {
+            win.calc();
           }
+          if (typeof win.payload === 'function') {
+            const fresh = win.payload();
+            if (fresh && typeof fresh === 'object') {
+              capturedPayload = {
+                ...fresh,
+                profile: {
+                  name: fresh.profile?.name || profile.name,
+                  dob: fresh.profile?.dob || dobDisplay,
+                  gender: fresh.profile?.gender || genderLabel,
+                  phone: fresh.profile?.phone || profile.phone,
+                },
+              };
+            }
+          }
+        } catch {
+          // Will fall back to direct profile payload below
         }
 
-        // Open "Hồ sơ học viên" accordion in Tab Tài chính so linked fields are immediately visible
         const profileSection = fTen?.closest('section.acc');
         if (profileSection) {
           profileSection.classList.add('open');
@@ -752,6 +1009,30 @@ export default function App() {
         win.scrollTo(0, 0);
       }
 
+      // Guaranteed fallback so registration data NEVER gets dropped even if iframe JS wasn't ready
+      if (!capturedPayload) {
+        capturedPayload = {
+          token: '',
+          sid: '',
+          seq: Date.now(),
+          demo: '',
+          profile: {
+            name: profile.name,
+            dob: dobDisplay,
+            gender: genderLabel,
+            phone: profile.phone,
+          },
+          fields: {
+            'Tài chính | Họ và tên [f_ten]': profile.name,
+            'Tài chính | Ngày sinh [f_ns]': profile.dob,
+            'Tài chính | Giới tính [f_gt]': genderLabel,
+            'Tài chính | Số điện thoại [f_sdt]': profile.phone,
+          },
+          results: {},
+        };
+      }
+
+      stageAndSyncPayload(capturedPayload);
       setIsGateOpen(false);
     },
     [stageAndSyncPayload]
@@ -808,15 +1089,12 @@ export default function App() {
     });
     void refreshDriveFiles(accessToken);
 
-    // Immediately flush any already entered/queued data into the new Sheet
     const live = readLivePayloadFromIframe();
     if (live && hasMeaningfulPayloadData(live)) {
       stageAndSyncPayload(live);
-    } else if (getSortedQueuedRecords().length > 0) {
-      void drainSyncQueue();
-    } else {
-      void refreshLivePreview(accessToken, created, firstTab);
     }
+    void drainSyncQueue();
+    void refreshLivePreview(accessToken, created, firstTab);
   };
 
   const handleQuickCreateFromBar = async () => {
@@ -844,26 +1122,33 @@ export default function App() {
     }
   };
 
-  const handleAdminUnlockSuccess = () => {
+  const handleAdminUnlockSuccess = (token: string) => {
+    adminTokenRef.current = token;
+    setAdminToken(token);
     setIsAdminPasswordOpen(false);
     setIsAdminUnlocked(true);
     setActiveView('sheet');
+
+    void refreshServerInbox(token);
+    void getWebhookConfig(token)
+      .then((status) => setWebhookStatus(status))
+      .catch(() => {});
     if (accessTokenRef.current && selectedSpreadsheetRef.current) {
-      if (getSortedQueuedRecords().length > 0) {
-        void drainSyncQueue();
-      }
+      void drainSyncQueue();
       void refreshLivePreview();
     }
   };
 
-  // Lock Admin UI back to normal user mode WITHOUT signing out of Google Drive,
-  // so student inputs keep silently auto-saving to the fixed Google Sheet.
+  // Lock Admin UI back to normal user mode WITHOUT clearing adminToken or Drive accessToken,
+  // so background auto-sync from server -> Google Sheet continues seamlessly.
   const handleLockAdmin = () => {
     setIsAdminUnlocked(false);
     setIsSheetManagerOpen(false);
+    setIsWebhookSetupOpen(false);
     setActiveView('program');
   };
 
+  // Full end-to-end 6 random user test: POST /api/submissions -> Google Sheet upsert -> mark synced
   const handleRunRandomTests = async () => {
     const token = accessTokenRef.current;
     const sheet = selectedSpreadsheetRef.current;
@@ -882,14 +1167,28 @@ export default function App() {
       for (let i = 0; i < samples.length; i++) {
         const sample = samples[i];
         setBatchTestStatus(
-          `Đang đổ mẫu ngẫu nhiên ${i + 1}/${samples.length}: ${sample.profile.name}…`
+          `Đang gửi & đổ mẫu ${i + 1}/${samples.length}: ${sample.profile.name}…`
         );
+        // 1) Post through real server endpoint just like a remote user on another phone
+        await submitPayloadToServer(sample);
+        // 2) Upsert into live Google Sheet
         const result = await upsertPayloadAuto(
           token,
           sheet.spreadsheetId,
           tabTitle,
           sample
         );
+        // 3) Mark synced on server
+        if (adminTokenRef.current) {
+          await markServerSubmissionsSynced(adminTokenRef.current, [
+            {
+              sid: sample.sid,
+              seq: sample.seq,
+              rowNumber: result.rowNumber,
+              syncedAt: result.timestamp,
+            },
+          ]).catch(() => {});
+        }
         savedRows.push(result.rowNumber);
         setSavedLocalRecords(recordSavedHistory(sample));
         setLastSync({
@@ -904,7 +1203,7 @@ export default function App() {
         });
       }
       setBatchTestStatus(
-        `Đã test và lưu thành công 6/6 mẫu ngẫu nhiên vào Google Sheet (dòng ${savedRows[0]}–${savedRows[savedRows.length - 1]}).`
+        `Đã test và lưu thành công 6/6 mẫu ngẫu nhiên qua máy chủ vào Google Sheet (dòng ${savedRows[0]}–${savedRows[savedRows.length - 1]}).`
       );
       await refreshLivePreview(token, sheet, tabTitle);
     } catch (err) {
@@ -916,6 +1215,12 @@ export default function App() {
   };
 
   const isDriveConnected = Boolean(user && accessToken);
+  const badgeCount =
+    sheetRows.length > 0
+      ? sheetRows.length
+      : serverSubmissions.length > 0
+        ? serverSubmissions.length
+        : savedLocalRecords.length;
 
   return (
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-[#03251a]">
@@ -969,7 +1274,7 @@ export default function App() {
               >
                 <FileSpreadsheet className="h-3.5 w-3.5" />
                 <span>Xem Google Sheet</span>
-                {(sheetRows.length > 0 || savedLocalRecords.length > 0) && (
+                {badgeCount > 0 && (
                   <span
                     className={`rounded-full px-1.5 py-0.5 text-[10px] font-extrabold ${
                       activeView === 'sheet'
@@ -977,9 +1282,7 @@ export default function App() {
                         : 'bg-[#0e5c3f] text-[#f5d062]'
                     }`}
                   >
-                    {sheetRows.length > 0
-                      ? sheetRows.length
-                      : savedLocalRecords.length}
+                    {badgeCount}
                   </span>
                 )}
               </button>
@@ -989,9 +1292,10 @@ export default function App() {
             <div className="flex flex-wrap items-center gap-2">
               {!isDriveConnected ? (
                 <>
-                  {queuedRecords.length > 0 && (
+                  {(serverPendingCount > 0 || queuedRecords.length > 0) && (
                     <span className="hidden text-[11px] text-[#f5d062] sm:inline">
-                      {queuedRecords.length} bản ghi chờ đổ về Sheet
+                      {Math.max(serverPendingCount, queuedRecords.length)} hồ sơ
+                      chờ đổ về Sheet
                     </span>
                   )}
                   <GoogleSignInButton
@@ -1129,6 +1433,8 @@ export default function App() {
             selectedSheetTitle={selectedSheetTitle}
             sheetHeaders={sheetHeaders}
             sheetRows={sheetRows}
+            serverSubmissions={serverSubmissions}
+            serverPendingCount={serverPendingCount}
             queuedRecords={queuedRecords}
             savedLocalRecords={savedLocalRecords}
             lastSync={lastSync}
@@ -1149,10 +1455,15 @@ export default function App() {
             onRefreshPreview={() => {
               void refreshLivePreview();
             }}
+            onSyncAllPendingNow={() => {
+              void drainSyncQueue();
+            }}
             onOpenSheetManager={() => setIsSheetManagerOpen(true)}
             onRunRandomTests={() => {
               void handleRunRandomTests();
             }}
+            webhookStatus={webhookStatus}
+            onOpenWebhookSetup={() => setIsWebhookSetupOpen(true)}
           />
         )}
       </div>
@@ -1170,6 +1481,19 @@ export default function App() {
         isOpen={isAdminPasswordOpen}
         onSuccess={handleAdminUnlockSuccess}
         onClose={() => setIsAdminPasswordOpen(false)}
+      />
+
+      {/* 24/7 Apps Script direct webhook setup modal (Admin only) */}
+      <AppsScriptSetupModal
+        isOpen={isAdminUnlocked && isWebhookSetupOpen}
+        adminToken={adminToken}
+        fixedSpreadsheetUrl={FIXED_SPREADSHEET_URL}
+        webhookStatus={webhookStatus}
+        onClose={() => setIsWebhookSetupOpen(false)}
+        onSaved={(status) => {
+          setWebhookStatus(status);
+          void refreshLivePreview();
+        }}
       />
 
       {/* Optional Sheet switcher / creator modal (Admin only) */}

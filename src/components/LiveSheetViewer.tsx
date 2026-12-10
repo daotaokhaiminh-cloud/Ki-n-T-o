@@ -11,13 +11,18 @@ import {
   Settings2,
   Clock,
   FlaskConical,
+  CloudUpload,
+  Users,
+  Radio,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type {
   FormPayload,
+  ServerSubmissionRecord,
   SpreadsheetMetadata,
   SyncRecord,
 } from '../types/sheets';
+import type { WebhookConfigStatus } from '../services/submissionApi';
 import { extractSpreadsheetId } from '../services/sheetsService';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
@@ -35,6 +40,8 @@ interface LiveSheetViewerProps {
   selectedSheetTitle: string;
   sheetHeaders: string[];
   sheetRows: string[][];
+  serverSubmissions: ServerSubmissionRecord[];
+  serverPendingCount: number;
   queuedRecords: FormPayload[];
   savedLocalRecords: FormPayload[];
   lastSync: SyncRecord | null;
@@ -44,8 +51,11 @@ interface LiveSheetViewerProps {
   onConnectById: (spreadsheetId: string) => Promise<void>;
   onSelectTab: (tabTitle: string) => void;
   onRefreshPreview: () => void;
+  onSyncAllPendingNow: () => void;
   onOpenSheetManager: () => void;
   onRunRandomTests: () => void;
+  webhookStatus: WebhookConfigStatus | null;
+  onOpenWebhookSetup: () => void;
 }
 
 const KEY_COLUMN_NAMES = [
@@ -76,6 +86,8 @@ export function LiveSheetViewer({
   selectedSheetTitle,
   sheetHeaders,
   sheetRows,
+  serverSubmissions,
+  serverPendingCount,
   queuedRecords,
   savedLocalRecords,
   lastSync,
@@ -85,9 +97,15 @@ export function LiveSheetViewer({
   onConnectById,
   onSelectTab,
   onRefreshPreview,
+  onSyncAllPendingNow,
   onOpenSheetManager,
   onRunRandomTests,
+  webhookStatus,
+  onOpenWebhookSetup,
 }: LiveSheetViewerProps) {
+  const [dataSourceTab, setDataSourceTab] = useState<'sheet' | 'server'>(
+    'sheet'
+  );
   const [viewMode, setViewMode] = useState<'summary' | 'all'>('summary');
   const [searchQuery, setSearchQuery] = useState('');
   const [urlInput, setUrlInput] = useState('');
@@ -122,6 +140,20 @@ export function LiveSheetViewer({
     );
   }, [sheetRows, searchQuery]);
 
+  const filteredServerSubmissions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return serverSubmissions;
+    return serverSubmissions.filter((rec) => {
+      const p = rec.payload.profile;
+      return (
+        (p?.name ?? '').toLowerCase().includes(q) ||
+        (p?.phone ?? '').toLowerCase().includes(q) ||
+        (p?.dob ?? '').toLowerCase().includes(q) ||
+        rec.sid.toLowerCase().includes(q)
+      );
+    });
+  }, [serverSubmissions, searchQuery]);
+
   const handleQuickCreate = async () => {
     setIsCreating(true);
     setUrlError(null);
@@ -149,34 +181,38 @@ export function LiveSheetViewer({
       setUrlInput('');
     } catch (err) {
       setUrlError(
-        err instanceof Error ? err.message : 'Không thể kết nối Google Sheet này.'
+        err instanceof Error
+          ? err.message
+          : 'Không thể kết nối Google Sheet này.'
       );
     } finally {
       setIsCreating(false);
     }
   };
 
-  // State 1: Not connected to Google Drive yet
+  // State 1: Not connected to Google Drive yet — STILL show all server submissions from EVERY user/device!
   if (!user || !hasAccessToken) {
-    const previewRecords =
+    const hasServerData = serverSubmissions.length > 0;
+    const fallbackLocalRecords =
       queuedRecords.length > 0 ? queuedRecords : savedLocalRecords;
+
     return (
-      <div className="flex h-full w-full flex-col items-center overflow-y-auto bg-[#03251a] p-6 text-[#f6f3e8]">
-        <div className="w-full max-w-2xl space-y-4">
-          <div className="rounded-2xl border border-[#c9a227]/60 bg-[#063322] p-6 text-center shadow-2xl">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-[#c9a227]/60 bg-[#0a4a32] text-[#f5d062]">
+      <div className="flex h-full w-full flex-col items-center overflow-y-auto bg-[#03251a] p-4 text-[#f6f3e8] sm:p-6">
+        <div className="w-full max-w-4xl space-y-4">
+          <div className="rounded-2xl border border-[#c9a227]/60 bg-[#063322] p-5 text-center shadow-2xl">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl border border-[#c9a227]/60 bg-[#0a4a32] text-[#f5d062]">
               <FileSpreadsheet className="h-6 w-6" />
             </div>
-            <h2 className="mt-3 text-lg font-extrabold text-[#f5d062]">
-              Kết nối Google Drive để đồng bộ &amp; xem Google Sheet
+            <h2 className="mt-3 text-base font-extrabold text-[#f5d062] sm:text-lg">
+              Kết nối Google Drive để tự động đổ toàn bộ dữ liệu về Google Sheet
             </h2>
-            <p className="mt-1.5 text-xs leading-relaxed text-[#b9d7c6]">
-              Đăng nhập Google một lần trong tab Admin — sau đó kể cả khi bạn
-              khóa lại tab Admin, mọi dữ liệu người dùng nhập sẽ tự động đổ âm
-              thầm về Google Sheet trên Drive.
+            <p className="mx-auto mt-1.5 max-w-xl text-xs leading-relaxed text-[#b9d7c6]">
+              Mọi người dùng nhập trên bất kỳ điện thoại hay máy tính nào đều đã
+              được hệ thống lưu tự động về máy chủ. Bấm kết nối Google Drive bên
+              dưới để đồng bộ toàn bộ hồ sơ vào Google Sheet đích của bạn.
             </p>
 
-            <div className="mt-5 flex flex-col items-center gap-3">
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
               <GoogleSignInButton
                 onClick={onSignIn}
                 disabled={isAuthenticating}
@@ -188,6 +224,30 @@ export function LiveSheetViewer({
                       : 'Đăng nhập Google Drive'
                 }
               />
+              <button
+                type="button"
+                onClick={onOpenWebhookSetup}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-extrabold transition cursor-pointer ${
+                  webhookStatus?.configured
+                    ? 'border-[#3fd2a0]/70 bg-[#083e2a] text-[#3fd2a0] hover:bg-[#0d563b]'
+                    : 'border-[#c9a227] bg-linear-to-b from-[#f8dd7a] to-[#c9a227] text-[#06301f] hover:brightness-105'
+                }`}
+              >
+                <Radio className="h-3.5 w-3.5" />
+                <span>
+                  {webhookStatus?.configured
+                    ? 'Đổ trực tiếp 24/7: ĐANG BẬT'
+                    : 'Bật đổ 100% trực tiếp 24/7'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={onRefreshPreview}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#1f7a57] bg-[#0a4a32] px-3 py-2 text-xs font-bold text-[#f6f3e8] hover:bg-[#0e5c3f] cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Tải lại danh sách</span>
+              </button>
               <a
                 href={fixedSpreadsheetUrl}
                 target="_blank"
@@ -200,15 +260,14 @@ export function LiveSheetViewer({
             </div>
           </div>
 
-          {previewRecords.length > 0 && (
+          {hasServerData ? (
             <div className="rounded-2xl border border-[#1f7a57] bg-[#042419] p-4 shadow-xl">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <p className="flex items-center gap-1.5 text-xs font-extrabold text-[#f5d062]">
-                  <Clock className="h-4 w-4" />
+                  <Users className="h-4 w-4" />
                   <span>
-                    {queuedRecords.length > 0
-                      ? `Dữ liệu người dùng đã lưu (${queuedRecords.length} bản ghi chờ đổ lên Sheet)`
-                      : `Lịch sử người dùng đã lưu trên máy (${previewRecords.length} bản ghi)`}
+                    Dữ liệu đã thu từ mọi thiết bị ({serverSubmissions.length}{' '}
+                    người · {serverPendingCount} chờ đổ lên Google Sheet)
                   </span>
                 </p>
               </div>
@@ -217,36 +276,39 @@ export function LiveSheetViewer({
                   <thead>
                     <tr className="border-b border-[#c9a227]/40 bg-[#06432c] text-[#f5d062]">
                       <th className="px-3 py-2 font-bold">#</th>
+                      <th className="px-3 py-2 font-bold">Cập nhật lúc</th>
                       <th className="px-3 py-2 font-bold">Họ và tên</th>
                       <th className="px-3 py-2 font-bold">Ngày sinh</th>
                       <th className="px-3 py-2 font-bold">Giới tính</th>
                       <th className="px-3 py-2 font-bold">Số điện thoại</th>
-                      <th className="px-3 py-2 font-bold">Trạng thái</th>
+                      <th className="px-3 py-2 font-bold">Google Sheet</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#1f7a57]/40">
-                    {previewRecords.slice(0, 20).map((r, idx) => {
-                      const isPending = queuedRecords.some(
-                        (q) => q.sid === r.sid
-                      );
+                    {serverSubmissions.map((rec, idx) => {
+                      const isPending =
+                        !rec.syncedToSheet || rec.syncedSeq < rec.payload.seq;
                       return (
-                        <tr key={r.sid} className="hover:bg-[#0a4a32]/50">
+                        <tr key={rec.sid} className="hover:bg-[#0a4a32]/50">
                           <td className="px-3 py-2 font-mono text-[11px] text-[#9ec4b0]">
                             {idx + 1}
                           </td>
+                          <td className="px-3 py-2 text-[#b9d7c6] whitespace-nowrap">
+                            {rec.updatedAt}
+                          </td>
                           <td className="px-3 py-2 font-semibold text-white">
-                            {r.profile?.name || '—'}
+                            {rec.payload.profile?.name || '—'}
                           </td>
                           <td className="px-3 py-2 text-[#d8efe2]">
-                            {r.profile?.dob || '—'}
+                            {rec.payload.profile?.dob || '—'}
                           </td>
                           <td className="px-3 py-2 text-[#d8efe2]">
-                            {r.profile?.gender || '—'}
+                            {rec.payload.profile?.gender || '—'}
                           </td>
                           <td className="px-3 py-2 font-mono text-[#d8efe2]">
-                            {r.profile?.phone || '—'}
+                            {rec.payload.profile?.phone || '—'}
                           </td>
-                          <td className="px-3 py-2">
+                          <td className="px-3 py-2 whitespace-nowrap">
                             <span
                               className={`inline-block rounded-md px-2 py-0.5 text-[10px] font-bold ${
                                 isPending
@@ -254,7 +316,11 @@ export function LiveSheetViewer({
                                   : 'bg-[#0e5c3f] text-[#3fd2a0]'
                               }`}
                             >
-                              {isPending ? 'Chờ đổ lên Sheet' : 'Đã lưu'}
+                              {isPending
+                                ? 'Chờ đổ lên Sheet'
+                                : rec.sheetRowNumber
+                                  ? `Đã đổ dòng ${rec.sheetRowNumber}`
+                                  : 'Đã đồng bộ'}
                             </span>
                           </td>
                         </tr>
@@ -264,7 +330,51 @@ export function LiveSheetViewer({
                 </table>
               </div>
             </div>
-          )}
+          ) : fallbackLocalRecords.length > 0 ? (
+            <div className="rounded-2xl border border-[#1f7a57] bg-[#042419] p-4 shadow-xl">
+              <p className="mb-3 flex items-center gap-1.5 text-xs font-extrabold text-[#f5d062]">
+                <Clock className="h-4 w-4" />
+                <span>
+                  Lịch sử trên thiết bị này ({fallbackLocalRecords.length} bản
+                  ghi)
+                </span>
+              </p>
+              <div className="overflow-x-auto rounded-xl border border-[#1f7a57]/70">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[#c9a227]/40 bg-[#06432c] text-[#f5d062]">
+                      <th className="px-3 py-2 font-bold">#</th>
+                      <th className="px-3 py-2 font-bold">Họ và tên</th>
+                      <th className="px-3 py-2 font-bold">Ngày sinh</th>
+                      <th className="px-3 py-2 font-bold">Giới tính</th>
+                      <th className="px-3 py-2 font-bold">Số điện thoại</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1f7a57]/40">
+                    {fallbackLocalRecords.slice(0, 20).map((r, idx) => (
+                      <tr key={r.sid} className="hover:bg-[#0a4a32]/50">
+                        <td className="px-3 py-2 font-mono text-[11px] text-[#9ec4b0]">
+                          {idx + 1}
+                        </td>
+                        <td className="px-3 py-2 font-semibold text-white">
+                          {r.profile?.name || '—'}
+                        </td>
+                        <td className="px-3 py-2 text-[#d8efe2]">
+                          {r.profile?.dob || '—'}
+                        </td>
+                        <td className="px-3 py-2 text-[#d8efe2]">
+                          {r.profile?.gender || '—'}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-[#d8efe2]">
+                          {r.profile?.phone || '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : null}
         </div>
       </div>
     );
@@ -295,9 +405,7 @@ export function LiveSheetViewer({
               <h2 className="text-base font-extrabold text-[#f5d062]">
                 Chưa mở được Google Sheet đích
               </h2>
-              <p className="text-xs text-[#b9d7c6]">
-                Tài khoản: {user.email}
-              </p>
+              <p className="text-xs text-[#b9d7c6]">Tài khoản: {user.email}</p>
             </div>
           </div>
 
@@ -360,7 +468,7 @@ export function LiveSheetViewer({
     );
   }
 
-  // State 3: Connected -> Live Google Sheet table view
+  // State 4: Connected -> Live Google Sheet & Multi-Device Server Inbox
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-[#03251a] text-[#f6f3e8]">
       {/* Sheet toolbar */}
@@ -417,6 +525,34 @@ export function LiveSheetViewer({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Switch between Google Sheet live rows and Server multi-device inbox */}
+          <div className="inline-flex overflow-hidden rounded-lg border border-[#1f7a57] bg-[#03251a] text-xs">
+            <button
+              type="button"
+              onClick={() => setDataSourceTab('sheet')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold transition cursor-pointer ${
+                dataSourceTab === 'sheet'
+                  ? 'bg-[#0e5c3f] text-[#f5d062]'
+                  : 'text-[#b9d7c6] hover:text-white'
+              }`}
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5" />
+              <span>Google Sheet ({sheetRows.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDataSourceTab('server')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold transition cursor-pointer ${
+                dataSourceTab === 'server'
+                  ? 'bg-[#0e5c3f] text-[#f5d062]'
+                  : 'text-[#b9d7c6] hover:text-white'
+              }`}
+            >
+              <Users className="h-3.5 w-3.5" />
+              <span>Mọi thiết bị ({serverSubmissions.length})</span>
+            </button>
+          </div>
+
           <div className="relative">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#9ec4b0]" />
             <input
@@ -428,37 +564,67 @@ export function LiveSheetViewer({
             />
           </div>
 
-          <div className="inline-flex overflow-hidden rounded-lg border border-[#1f7a57] bg-[#03251a] text-xs">
+          {dataSourceTab === 'sheet' && (
+            <div className="inline-flex overflow-hidden rounded-lg border border-[#1f7a57] bg-[#03251a] text-xs">
+              <button
+                type="button"
+                onClick={() => setViewMode('summary')}
+                className={`px-2.5 py-1.5 font-semibold transition cursor-pointer ${
+                  viewMode === 'summary'
+                    ? 'bg-[#0e5c3f] text-[#f5d062]'
+                    : 'text-[#b9d7c6] hover:text-white'
+                }`}
+              >
+                Cột chính
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('all')}
+                className={`px-2.5 py-1.5 font-semibold transition cursor-pointer ${
+                  viewMode === 'all'
+                    ? 'bg-[#0e5c3f] text-[#f5d062]'
+                    : 'text-[#b9d7c6] hover:text-white'
+                }`}
+              >
+                Tất cả ({sheetHeaders.length})
+              </button>
+            </div>
+          )}
+
+          {serverPendingCount > 0 && (
             <button
               type="button"
-              onClick={() => setViewMode('summary')}
-              className={`px-2.5 py-1.5 font-semibold transition cursor-pointer ${
-                viewMode === 'summary'
-                  ? 'bg-[#0e5c3f] text-[#f5d062]'
-                  : 'text-[#b9d7c6] hover:text-white'
-              }`}
+              onClick={onSyncAllPendingNow}
+              disabled={isSyncing || isRunningBatchTest}
+              className="inline-flex items-center gap-1 rounded-lg bg-[#0e5c3f] border border-[#3fd2a0]/70 px-2.5 py-1.5 text-xs font-bold text-[#f5d062] hover:bg-[#137451] disabled:opacity-50 cursor-pointer"
             >
-              Cột chính
+              <CloudUpload className="h-3.5 w-3.5 text-[#3fd2a0]" />
+              <span>Đổ {serverPendingCount} hồ sơ lên Sheet</span>
             </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('all')}
-              className={`px-2.5 py-1.5 font-semibold transition cursor-pointer ${
-                viewMode === 'all'
-                  ? 'bg-[#0e5c3f] text-[#f5d062]'
-                  : 'text-[#b9d7c6] hover:text-white'
-              }`}
-            >
-              Tất cả ({sheetHeaders.length})
-            </button>
-          </div>
+          )}
+
+          <button
+            type="button"
+            onClick={onOpenWebhookSetup}
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-bold transition cursor-pointer ${
+              webhookStatus?.configured
+                ? 'border-[#3fd2a0]/70 bg-[#083e2a] text-[#3fd2a0] hover:bg-[#0d563b]'
+                : 'border-[#c9a227] bg-[#0a4a32] text-[#f5d062] hover:bg-[#0e5c3f]'
+            }`}
+            title="Cấu hình đổ dữ liệu trực tiếp 24/7 ngay cả khi Admin không mở máy"
+          >
+            <Radio className="h-3.5 w-3.5" />
+            <span>
+              {webhookStatus?.configured ? '24/7: Đang bật' : 'Bật đổ 24/7'}
+            </span>
+          </button>
 
           <button
             type="button"
             onClick={onRunRandomTests}
             disabled={isRunningBatchTest || isSyncing}
             className="inline-flex items-center gap-1 rounded-lg border border-[#c9a227]/70 bg-[#0a4a32] px-2.5 py-1.5 text-xs font-bold text-[#f5d062] transition hover:bg-[#0e5c3f] disabled:opacity-50 cursor-pointer"
-            title="Đổ thử 6 hồ sơ ngẫu nhiên trực tiếp vào Google Sheet để kiểm tra lưu"
+            title="Gửi thử 6 hồ sơ ngẫu nhiên qua máy chủ và tự động đổ vào Google Sheet"
           >
             {isRunningBatchTest ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -503,9 +669,88 @@ export function LiveSheetViewer({
         </div>
       </div>
 
-      {/* Live table body */}
+      {/* Table body */}
       <div className="flex-1 overflow-auto p-3 sm:p-4">
-        {isLoadingPreview && sheetHeaders.length === 0 ? (
+        {dataSourceTab === 'server' ? (
+          filteredServerSubmissions.length === 0 ? (
+            <div className="mx-auto mt-10 max-w-md rounded-2xl border border-dashed border-[#c9a227]/50 bg-[#063322]/70 p-6 text-center">
+              <Users className="mx-auto h-9 w-9 text-[#f5d062]/80" />
+              <p className="mt-2 text-sm font-bold text-white">
+                Chưa có dữ liệu từ thiết bị nào
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-[#b9d7c6]">
+                Khi người dùng nhập thông tin trên bất kỳ điện thoại hay máy
+                tính nào, hồ sơ sẽ tự động gửi về đây và đổ lên Google Sheet.
+              </p>
+            </div>
+          ) : (
+            <div className="overflow-x-auto rounded-xl border border-[#1f7a57] bg-[#042419] shadow-lg">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#c9a227]/50 bg-[#06432c] text-[#f5d062]">
+                    <th className="px-3 py-2.5 font-bold">#</th>
+                    <th className="px-3 py-2.5 font-bold">Cập nhật lúc</th>
+                    <th className="px-3 py-2.5 font-bold">Họ và tên</th>
+                    <th className="px-3 py-2.5 font-bold">Ngày sinh</th>
+                    <th className="px-3 py-2.5 font-bold">Giới tính</th>
+                    <th className="px-3 py-2.5 font-bold">Số điện thoại</th>
+                    <th className="px-3 py-2.5 font-bold">Trạng thái Sheet</th>
+                    <th className="px-3 py-2.5 font-bold">Mã phiên</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1f7a57]/50">
+                  {filteredServerSubmissions.map((rec, idx) => {
+                    const isPending =
+                      !rec.syncedToSheet || rec.syncedSeq < rec.payload.seq;
+                    return (
+                      <tr
+                        key={rec.sid}
+                        className="transition hover:bg-[#0a4a32]/60"
+                      >
+                        <td className="px-3 py-2 font-mono text-[11px] text-[#9ec4b0]">
+                          {idx + 1}
+                        </td>
+                        <td className="px-3 py-2 text-[#b9d7c6] whitespace-nowrap">
+                          {rec.updatedAt}
+                        </td>
+                        <td className="px-3 py-2 font-semibold text-white">
+                          {rec.payload.profile?.name || '—'}
+                        </td>
+                        <td className="px-3 py-2 text-[#f6f3e8]">
+                          {rec.payload.profile?.dob || '—'}
+                        </td>
+                        <td className="px-3 py-2 text-[#f6f3e8]">
+                          {rec.payload.profile?.gender || '—'}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-[#f6f3e8]">
+                          {rec.payload.profile?.phone || '—'}
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <span
+                            className={`inline-block rounded-md px-2 py-0.5 text-[10px] font-bold ${
+                              isPending
+                                ? 'bg-[#c9a227]/20 text-[#f5d062]'
+                                : 'bg-[#0e5c3f] text-[#3fd2a0]'
+                            }`}
+                          >
+                            {isPending
+                              ? 'Chờ đổ lên Sheet'
+                              : rec.sheetRowNumber
+                                ? `Đã đổ dòng ${rec.sheetRowNumber}`
+                                : 'Đã đồng bộ'}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 font-mono text-[11px] text-[#9ec4b0]">
+                          {rec.sid}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : isLoadingPreview && sheetHeaders.length === 0 ? (
           <div className="flex h-48 items-center justify-center gap-2 text-sm text-[#b9d7c6]">
             <Loader2 className="h-5 w-5 animate-spin text-[#f5d062]" />
             <span>Đang tải dữ liệu trực tiếp từ Google Sheet…</span>
@@ -517,9 +762,8 @@ export function LiveSheetViewer({
               Bảng tính chưa có dòng dữ liệu nào
             </p>
             <p className="mt-1 text-xs leading-relaxed text-[#b9d7c6]">
-              Hãy chuyển sang tab <strong className="text-[#f5d062]">Chương trình</strong>, bấm{' '}
-              <strong>Vào chương trình</strong> và nhập Họ tên, Ngày sinh, Giới
-              tính, Số điện thoại — dữ liệu sẽ tự động đổ về đây ngay lập tức.
+              Mọi thông tin người dùng nhập từ mọi thiết bị sẽ tự động lưu về
+              máy chủ và đổ lên Google Sheet ngay lập tức.
             </p>
           </div>
         ) : (

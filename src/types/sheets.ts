@@ -76,3 +76,15 @@ export interface SyncLogEntry {
   status: 'success' | 'error';
   message: string;
 }
+
+export interface ServerSubmissionRecord {
+  sid: string;
+  payload: FormPayload;
+  receivedAt: string;
+  updatedAt: string;
+  syncedToSheet: boolean;
+  syncedSeq: number;
+  sheetRowNumber: number | null;
+  syncedAt: string | null;
+}
+
