@@ -41,9 +41,14 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
   return data;
 }
 
-export async function submitPayloadToServer(
-  payload: FormPayload
-): Promise<{ ok: boolean; sid: string; seq: number; receivedAt: string }> {
+export async function submitPayloadToServer(payload: FormPayload): Promise<{
+  ok: boolean;
+  sid: string;
+  seq: number;
+  receivedAt: string;
+  syncedToSheet?: boolean;
+  sheetRowNumber?: number | null;
+}> {
   const body = JSON.stringify(payload);
   const res = await fetch('/api/submissions', {
     method: 'POST',

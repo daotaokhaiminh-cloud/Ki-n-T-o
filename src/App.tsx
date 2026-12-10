@@ -568,7 +568,7 @@ export default function App() {
       saveRecordMap(SERVER_RETRY_STORAGE_KEY, retryMap, 40);
 
       void submitPayloadToServer(normalized)
-        .then(() => {
+        .then((serverRes) => {
           const latestRetry = loadRecordMap(SERVER_RETRY_STORAGE_KEY);
           if (
             latestRetry[sid] &&
@@ -577,26 +577,59 @@ export default function App() {
             delete latestRetry[sid];
             saveRecordMap(SERVER_RETRY_STORAGE_KEY, latestRetry, 40);
           }
+
+          // If the 24/7 server webhook already wrote directly to Google Sheet, clear local queue & avoid double-writing
+          if (serverRes.syncedToSheet) {
+            const latestQueue = loadRecordMap(SYNC_QUEUE_STORAGE_KEY);
+            if (
+              latestQueue[sid] &&
+              (latestQueue[sid].seq || 0) <= normalized.seq
+            ) {
+              delete latestQueue[sid];
+              saveRecordMap(SYNC_QUEUE_STORAGE_KEY, latestQueue, 40);
+              setQueuedRecords(getSortedQueuedRecords());
+            }
+            if (
+              typeof serverRes.sheetRowNumber === 'number' &&
+              serverRes.sheetRowNumber >= 2
+            ) {
+              setLastSync({
+                timestamp: serverRes.receivedAt,
+                action: 'update',
+                rowNumber: serverRes.sheetRowNumber,
+                columnCount: 0,
+                spreadsheetTitle:
+                  selectedSpreadsheetRef.current?.title ?? DEFAULT_SHEET_TITLE,
+                sheetTitle: selectedSheetTitleRef.current || DEFAULT_TAB_TITLE,
+                profileName: normalized.profile?.name || 'Học viên',
+                sid: normalized.sid,
+              });
+            }
+            return;
+          }
+
+          if (accessTokenRef.current && selectedSpreadsheetRef.current) {
+            void drainSyncQueue();
+          }
         })
         .catch(() => {
           // Automatic retry after 3s handles mobile network hiccups or Cloud Run cold starts
           window.setTimeout(() => {
             void flushLocalServerRetryQueue();
           }, 3000);
+          if (accessTokenRef.current && selectedSpreadsheetRef.current) {
+            void drainSyncQueue();
+          }
         });
 
-      // 2. Also update local history + local direct-to-Sheet queue
+      // 2. Also update local history + local direct-to-Sheet fallback queue
       const queue = loadRecordMap(SYNC_QUEUE_STORAGE_KEY);
       queue[sid] = normalized;
       saveRecordMap(SYNC_QUEUE_STORAGE_KEY, queue, 40);
       setQueuedRecords(getSortedQueuedRecords());
       setSavedLocalRecords(recordSavedHistory(normalized));
-
-      if (accessTokenRef.current && selectedSpreadsheetRef.current) {
-        void drainSyncQueue();
-      }
     },
-    [drainSyncQueue]
+    [drainSyncQueue, flushLocalServerRetryQueue]
   );
 
   const readLivePayloadFromIframe = useCallback((): FormPayload | null => {
@@ -1024,7 +1057,7 @@ export default function App() {
           },
           fields: {
             'Tài chính | Họ và tên [f_ten]': profile.name,
-            'Tài chính | Ngày sinh [f_ns]': profile.dob,
+            'Tài chính | Ngày tháng năm sinh [f_ns]': profile.dob,
             'Tài chính | Giới tính [f_gt]': genderLabel,
             'Tài chính | Số điện thoại [f_sdt]': profile.phone,
           },
@@ -1169,35 +1202,49 @@ export default function App() {
         setBatchTestStatus(
           `Đang gửi & đổ mẫu ${i + 1}/${samples.length}: ${sample.profile.name}…`
         );
-        // 1) Post through real server endpoint just like a remote user on another phone
-        await submitPayloadToServer(sample);
-        // 2) Upsert into live Google Sheet
-        const result = await upsertPayloadAuto(
-          token,
-          sheet.spreadsheetId,
-          tabTitle,
-          sample
-        );
-        // 3) Mark synced on server
-        if (adminTokenRef.current) {
-          await markServerSubmissionsSynced(adminTokenRef.current, [
-            {
-              sid: sample.sid,
-              seq: sample.seq,
-              rowNumber: result.rowNumber,
-              syncedAt: result.timestamp,
-            },
-          ]).catch(() => {});
+        // 1) Post through real server endpoint (automatically forwards via 24/7 Apps Script webhook)
+        const serverRes = await submitPayloadToServer(sample);
+        let rowNumber = serverRes.sheetRowNumber ?? 0;
+        let action: 'append' | 'update' = 'append';
+        let timestamp = serverRes.receivedAt;
+        let columnCount = 0;
+
+        // 2) Fallback to Drive OAuth direct upsert only if 24/7 webhook didn't already write it
+        if (!serverRes.syncedToSheet && token && sheet) {
+          const result = await upsertPayloadAuto(
+            token,
+            sheet.spreadsheetId,
+            tabTitle,
+            sample
+          );
+          rowNumber = result.rowNumber;
+          action = result.action;
+          timestamp = result.timestamp;
+          columnCount = result.columnCount;
+
+          if (adminTokenRef.current) {
+            await markServerSubmissionsSynced(adminTokenRef.current, [
+              {
+                sid: sample.sid,
+                seq: sample.seq,
+                rowNumber: result.rowNumber,
+                syncedAt: result.timestamp,
+              },
+            ]).catch(() => {});
+          }
         }
-        savedRows.push(result.rowNumber);
+
+        if (rowNumber >= 2) {
+          savedRows.push(rowNumber);
+        }
         setSavedLocalRecords(recordSavedHistory(sample));
         setLastSync({
-          timestamp: result.timestamp,
-          action: result.action,
-          rowNumber: result.rowNumber,
-          columnCount: result.columnCount,
-          spreadsheetTitle: result.spreadsheetTitle,
-          sheetTitle: result.sheetTitle,
+          timestamp,
+          action,
+          rowNumber: rowNumber || 2,
+          columnCount,
+          spreadsheetTitle: sheet?.title ?? DEFAULT_SHEET_TITLE,
+          sheetTitle: tabTitle || DEFAULT_TAB_TITLE,
           profileName: sample.profile.name,
           sid: sample.sid,
         });

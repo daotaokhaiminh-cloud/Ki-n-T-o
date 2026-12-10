@@ -150,16 +150,20 @@ export function generateRandomTestPayloads(count = 6): FormPayload[] {
       'TÓM TẮT | Thuế giảm nhờ BHNT, y tế, giáo dục [t_sv]':
         taxReductionBenefit,
       'Tài chính | Họ và tên [f_ten]': fullName,
-      'Tài chính | Ngày sinh [f_ns]': dobIso,
+      'Tài chính | Ngày tháng năm sinh [f_ns]': dobIso,
       'Tài chính | Giới tính [f_gt]': gender,
       'Tài chính | Số điện thoại [f_sdt]': phone,
       'Tài chính | Thu nhập thực nhận (NET)/tháng [f_net]': monthlyNet,
-      'Tài chính | Chi tiêu thiết yếu/tháng [f_cp]': Math.round(
-        monthlyNet * 0.45
+      'Tài chính | Chi phí thiết yếu (ăn ở, đi lại, học, y tế) [f_ty]':
+        Math.round(monthlyNet * 0.45),
+      'Tài chính | Quỹ dự phòng hiện có [f_q]': Math.round(monthlyNet * 4),
+      'Quyết toán | Phí BHNT/hưu trí bạn tự đóng cả năm [y_bt]': bhntAnnual,
+      'Quyết toán | Chi phí khám chữa bệnh tự trả [y_yt]': Math.round(
+        medicalEducation * 0.6
       ),
-      'Tài chính | Quỹ dự phòng hiện có [f_dp]': Math.round(monthlyNet * 4),
-      'Quyết toán | Phí BHNT đã đóng trong năm [y_bhnt]': bhntAnnual,
-      'Quyết toán | Chi phí y tế & giáo dục hợp lệ [y_yt]': medicalEducation,
+      'Quyết toán | Chi phí giáo dục, đào tạo [y_gd]': Math.round(
+        medicalEducation * 0.4
+      ),
     };
 
     for (let d = 0; d < depCount; d++) {
@@ -172,13 +176,12 @@ export function generateRandomTestPayloads(count = 6): FormPayload[] {
     }
 
     const results: Record<string, string> = {
-      'KQ Tài chính | Tỷ lệ tiết kiệm dự kiến [r_tk]': `${randomInt(22, 42)}%`,
-      'KQ Quyết toán | Tổng thuế TNCN 2027 phải nộp [yc0]':
-        formatVnd(annualTax),
-      'KQ Quyết toán | Kết quả quyết toán [yc1]':
+      'KQ Tài chính | Tỷ lệ tích lũy [o_tl]': `${randomInt(22, 42)}%`,
+      'KQ Quyết toán | Thuế TNCN phải nộp cả năm [y_8]': formatVnd(annualTax),
+      'KQ Quyết toán | Chênh lệch = đã khấu trừ − phải nộp [y_cl3]':
         refundOrPayable >= 0
-          ? `Được hoàn ${formatVnd(refundOrPayable)}`
-          : `Nộp thêm ${formatVnd(Math.abs(refundOrPayable))}`,
+          ? `+${formatVnd(refundOrPayable)}`
+          : `-${formatVnd(Math.abs(refundOrPayable))}`,
     };
 
     payloads.push({
