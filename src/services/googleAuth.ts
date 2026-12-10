@@ -62,18 +62,39 @@ export async function signInWithGoogle(options?: {
     provider.setCustomParameters({ prompt: 'select_account' });
   }
 
-  const result = await signInWithPopup(auth, provider);
-  const credential = GoogleAuthProvider.credentialFromResult(result);
-  const accessToken = credential?.accessToken ?? null;
+  try {
+    const result = await signInWithPopup(auth, provider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    const accessToken = credential?.accessToken ?? null;
 
-  if (!accessToken) {
-    throw new Error(
-      'Không nhận được quyền truy cập Google Sheets/Drive. Vui lòng thử đăng nhập lại.'
-    );
+    if (!accessToken) {
+      throw new Error(
+        'Không nhận được quyền truy cập Google Sheets/Drive. Vui lòng thử đăng nhập lại.'
+      );
+    }
+
+    setCachedAccessToken(accessToken);
+    return { user: result.user, accessToken };
+  } catch (err: unknown) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code ?? '')
+        : '';
+    if (code === 'auth/unauthorized-domain') {
+      throw new Error(
+        'Tên miền chia sẻ này chưa hỗ trợ cửa sổ đăng nhập Google. Vui lòng cập nhật mã Apps Script để đăng nhập Admin trực tiếp bằng mật khẩu không cần Google Popup.'
+      );
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error(
+        'Trình duyệt đã chặn cửa sổ đăng nhập Google. Vui lòng cho phép mở cửa sổ bật lên (pop-up) rồi thử lại.'
+      );
+    }
+    if (code === 'auth/popup-closed-by-user') {
+      throw new Error('Bạn đã đóng cửa sổ đăng nhập Google trước khi hoàn tất.');
+    }
+    throw err;
   }
-
-  setCachedAccessToken(accessToken);
-  return { user: result.user, accessToken };
 }
 
 export async function signOutGoogle(): Promise<void> {

@@ -190,8 +190,8 @@ export function LiveSheetViewer({
     }
   };
 
-  // State 1: Not connected to Google Drive yet — STILL show all server submissions from EVERY user/device!
-  if (!user || !hasAccessToken) {
+  // State 1: Not connected to Google Drive yet and no live Sheet loaded via Apps Script
+  if ((!user || !hasAccessToken) && !selectedSpreadsheet) {
     const hasServerData = serverSubmissions.length > 0;
     const fallbackLocalRecords =
       queuedRecords.length > 0 ? queuedRecords : savedLocalRecords;
@@ -405,7 +405,9 @@ export function LiveSheetViewer({
               <h2 className="text-base font-extrabold text-[#f5d062]">
                 Chưa mở được Google Sheet đích
               </h2>
-              <p className="text-xs text-[#b9d7c6]">Tài khoản: {user.email}</p>
+              <p className="text-xs text-[#b9d7c6]">
+                Tài khoản: {user?.email || 'Quản trị viên'}
+              </p>
             </div>
           </div>
 
@@ -648,14 +650,16 @@ export function LiveSheetViewer({
             <span>Làm mới</span>
           </button>
 
-          <button
-            type="button"
-            onClick={onOpenSheetManager}
-            className="inline-flex items-center gap-1 rounded-lg border border-[#1f7a57] bg-[#0a4a32] px-2.5 py-1.5 text-xs font-semibold text-[#f6f3e8] hover:bg-[#0e5c3f] cursor-pointer"
-          >
-            <Settings2 className="h-3.5 w-3.5 text-[#f5d062]" />
-            <span>Đổi Sheet</span>
-          </button>
+          {hasAccessToken && (
+            <button
+              type="button"
+              onClick={onOpenSheetManager}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#1f7a57] bg-[#0a4a32] px-2.5 py-1.5 text-xs font-semibold text-[#f6f3e8] hover:bg-[#0e5c3f] cursor-pointer"
+            >
+              <Settings2 className="h-3.5 w-3.5 text-[#f5d062]" />
+              <span>Đổi Sheet</span>
+            </button>
+          )}
 
           <a
             href={selectedSpreadsheet.spreadsheetUrl}

@@ -34,11 +34,13 @@ import {
   ApiRequestError,
   deriveStablePersonSid,
   fetchServerSubmissions,
+  fetchSheetViaAppsScript,
   getWebhookConfig,
   isDirectIntakeAvailable,
   markServerSubmissionsSynced,
   sendBeaconPayload,
   submitPayloadToServer,
+  type AdminAuthBackend,
   type WebhookConfigStatus,
 } from './services/submissionApi';
 import type {
@@ -71,7 +73,6 @@ const SERVER_RETRY_STORAGE_KEY = 'kttv27_server_retry';
 const SAVED_HISTORY_STORAGE_KEY = 'kttv27_saved_history';
 const DEFAULT_SHEET_TITLE = 'Kiến Tạo Thịnh Vượng 2027 - Dữ liệu học viên';
 const DEFAULT_TAB_TITLE = 'DuLieu_KTTV2027';
-const OWNER_ADMIN_EMAIL = 'daotaokhaiminh@gmail.com';
 
 interface SavedTargetRef {
   spreadsheetId: string;
@@ -215,6 +216,7 @@ export default function App() {
 
   // Live refs for single-flight automatic sync (kept in memory even after Admin locks UI)
   const adminTokenRef = useRef<string | null>(null);
+  const adminBackendRef = useRef<AdminAuthBackend>('express');
   const accessTokenRef = useRef<string | null>(getAccessToken());
   const selectedSpreadsheetRef = useRef<SpreadsheetMetadata | null>(null);
   const selectedSheetTitleRef = useRef<string>('');
@@ -224,6 +226,7 @@ export default function App() {
 
   const [isAdminUnlocked, setIsAdminUnlocked] = useState(false);
   const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminBackend, setAdminBackend] = useState<AdminAuthBackend>('express');
   const [isAdminPasswordOpen, setIsAdminPasswordOpen] = useState(false);
 
   const [activeView, setActiveView] = useState<'program' | 'sheet'>('program');
@@ -279,6 +282,10 @@ export default function App() {
   useEffect(() => {
     adminTokenRef.current = adminToken;
   }, [adminToken]);
+
+  useEffect(() => {
+    adminBackendRef.current = adminBackend;
+  }, [adminBackend]);
 
   useEffect(() => {
     accessTokenRef.current = accessToken;
@@ -347,9 +354,10 @@ export default function App() {
     }
   }, []);
 
-  // Fetch all multi-device submissions from backend server (Admin only)
+  // Fetch all multi-device submissions from Express backend server (Admin only)
   const refreshServerInbox = useCallback(
     async (tokenOverride?: string | null) => {
+      if (adminBackendRef.current !== 'express') return null;
       const token = tokenOverride ?? adminTokenRef.current;
       if (!token) return null;
       try {
@@ -375,25 +383,61 @@ export default function App() {
       const sheet = sheetArg ?? selectedSpreadsheetRef.current;
       const tab = tabArg ?? selectedSheetTitleRef.current;
 
-      if (adminTokenRef.current) {
+      if (adminTokenRef.current && adminBackendRef.current === 'express') {
         void refreshServerInbox();
       }
-      if (!token || !sheet || !tab) return;
 
-      setIsLoadingPreview(true);
-      try {
-        const preview = await fetchSheetPreview(
-          token,
-          sheet.spreadsheetId,
-          tab,
-          150
-        );
-        setSheetHeaders(preview.headers);
-        setSheetRows(preview.rows);
-      } catch (err) {
-        handleApiError(err, 'Không thể tải nội dung Google Sheet.');
-      } finally {
-        setIsLoadingPreview(false);
+      // If Google Drive OAuth is connected, read live preview from Sheets API
+      if (token && sheet && tab) {
+        setIsLoadingPreview(true);
+        try {
+          const preview = await fetchSheetPreview(
+            token,
+            sheet.spreadsheetId,
+            tab,
+            150
+          );
+          setSheetHeaders(preview.headers);
+          setSheetRows(preview.rows);
+        } catch (err) {
+          handleApiError(err, 'Không thể tải nội dung Google Sheet.');
+        } finally {
+          setIsLoadingPreview(false);
+        }
+        return;
+      }
+
+      // Otherwise, if unlocked via Google Apps Script Admin backend, read live Sheet directly via Apps Script (no Drive popup needed!)
+      if (adminTokenRef.current && adminBackendRef.current === 'apps_script') {
+        setIsLoadingPreview(true);
+        try {
+          const snapshot = await fetchSheetViaAppsScript(adminTokenRef.current);
+          const meta: SpreadsheetMetadata = {
+            spreadsheetId: snapshot.spreadsheetId || FIXED_SPREADSHEET_ID,
+            title: snapshot.spreadsheetTitle || DEFAULT_SHEET_TITLE,
+            spreadsheetUrl: snapshot.spreadsheetUrl || FIXED_SPREADSHEET_URL,
+            sheets: [
+              {
+                sheetId: 0,
+                title: snapshot.sheetTitle || DEFAULT_TAB_TITLE,
+                index: 0,
+                rowCount: snapshot.rows.length + 1,
+                columnCount: snapshot.headers.length,
+              },
+            ],
+          };
+          setSelectedSpreadsheet(meta);
+          selectedSpreadsheetRef.current = meta;
+          setSelectedSheetTitle(snapshot.sheetTitle || DEFAULT_TAB_TITLE);
+          selectedSheetTitleRef.current =
+            snapshot.sheetTitle || DEFAULT_TAB_TITLE;
+          setSheetHeaders(snapshot.headers);
+          setSheetRows(snapshot.rows);
+        } catch (err) {
+          handleApiError(err, 'Không thể tải nội dung Google Sheet từ Apps Script.');
+        } finally {
+          setIsLoadingPreview(false);
+        }
       }
     },
     [handleApiError, refreshServerInbox]
@@ -476,8 +520,9 @@ export default function App() {
         });
       }
 
-      // 2) Drain ALL pending submissions from ALL remote users/devices via backend server
-      const aToken = adminTokenRef.current;
+      // 2) Drain ALL pending submissions from ALL remote users/devices via Express backend server
+      const aToken =
+        adminBackendRef.current === 'express' ? adminTokenRef.current : null;
       if (aToken && accessTokenRef.current && selectedSpreadsheetRef.current) {
         const pendingData = await fetchServerSubmissions(aToken, true);
         setServerPendingCount(pendingData.pendingCount);
@@ -689,7 +734,7 @@ export default function App() {
   // Background polling while Admin session is active:
   // Even after Admin clicks "Khóa Admin", keep auto-syncing remote student submissions to Google Sheet every 5s!
   useEffect(() => {
-    if (!adminToken) return;
+    if (!adminToken || adminBackend !== 'express') return;
 
     const tick = async () => {
       if (accessTokenRef.current && selectedSpreadsheetRef.current) {
@@ -707,7 +752,7 @@ export default function App() {
     return () => {
       window.clearInterval(timer);
     };
-  }, [adminToken, isAdminUnlocked, drainSyncQueue, refreshServerInbox]);
+  }, [adminToken, adminBackend, isAdminUnlocked, drainSyncQueue, refreshServerInbox]);
 
   // Clean up iframe listeners & timers on unmount
   useEffect(() => {
@@ -1157,74 +1202,40 @@ export default function App() {
     }
   };
 
-  const handleAdminUnlockSuccess = (token: string) => {
+  const handleAdminUnlockSuccess = (
+    token: string,
+    backend: AdminAuthBackend
+  ) => {
     adminTokenRef.current = token;
+    adminBackendRef.current = backend;
     setAdminToken(token);
+    setAdminBackend(backend);
     setIsAdminPasswordOpen(false);
     setIsAdminUnlocked(true);
     setActiveView('sheet');
 
-    void refreshServerInbox(token);
-    void getWebhookConfig(token)
-      .then((status) => setWebhookStatus(status))
-      .catch(() => {});
-    if (accessTokenRef.current && selectedSpreadsheetRef.current) {
-      void drainSyncQueue();
+    if (backend === 'express') {
+      void refreshServerInbox(token);
+      void getWebhookConfig(token)
+        .then((status) => setWebhookStatus(status))
+        .catch(() => {});
+      if (accessTokenRef.current && selectedSpreadsheetRef.current) {
+        void drainSyncQueue();
+        void refreshLivePreview();
+      }
+    } else if (backend === 'apps_script') {
+      if (isDirectIntakeAvailable()) {
+        setWebhookStatus({
+          configured: true,
+          source: 'default',
+          maskedUrl: 'https://script.google.com/macros/s/…/exec',
+          lastSuccessAt: null,
+          lastError: null,
+        });
+      }
       void refreshLivePreview();
     }
   };
-
-  // Verified Google Sheet Owner Admin unlock (used automatically when opened via a static Share URL without Express /api/*)
-  const handleGoogleOwnerAdminUnlock = useCallback(async () => {
-    setErrorMessage(null);
-    let authUser = user;
-    let token = accessTokenRef.current;
-
-    if (!authUser || !token) {
-      const authResult = await signInWithGoogle({ forceAccountSelect: true });
-      authUser = authResult.user;
-      token = authResult.accessToken;
-    }
-
-    const signedInEmail = (authUser?.email ?? '').trim().toLowerCase();
-    if (!authUser?.emailVerified || signedInEmail !== OWNER_ADMIN_EMAIL) {
-      await signOutGoogle().catch(() => {});
-      throw new Error(
-        'Chỉ tài khoản Google chủ sở hữu Google Sheet mới có quyền mở khu vực Admin.'
-      );
-    }
-
-    try {
-      const saved = loadSavedTarget();
-      await connectSpreadsheetById(token, FIXED_SPREADSHEET_ID, saved.sheetTitle);
-      void refreshDriveFiles(token);
-      setIsAdminPasswordOpen(false);
-      setIsAdminUnlocked(true);
-      setActiveView('sheet');
-      if (isDirectIntakeAvailable()) {
-        setWebhookStatus((prev) =>
-          prev ?? {
-            configured: true,
-            source: 'default',
-            maskedUrl: 'https://script.google.com/macros/s/…/exec',
-            lastSuccessAt: null,
-            lastError: null,
-          }
-        );
-      }
-    } catch (err) {
-      if (
-        err instanceof GoogleApiError &&
-        (err.status === 401 || err.status === 403 || err.status === 404)
-      ) {
-        clearAccessToken();
-        throw new Error(
-          'Tài khoản Google này không có quyền chỉnh sửa Google Sheet quản trị.'
-        );
-      }
-      throw err;
-    }
-  }, [user, connectSpreadsheetById, refreshDriveFiles]);
 
   // Lock Admin UI back to normal user mode WITHOUT clearing adminToken or Drive accessToken,
   // so background auto-sync from server -> Google Sheet continues seamlessly.
@@ -1235,12 +1246,12 @@ export default function App() {
     setActiveView('program');
   };
 
-  // Full end-to-end 6 random user test: POST /api/submissions -> Google Sheet upsert -> mark synced
+  // Full end-to-end 6 random user test: works via 24/7 Apps Script OR Google Drive OAuth
   const handleRunRandomTests = async () => {
     const token = accessTokenRef.current;
     const sheet = selectedSpreadsheetRef.current;
     const tabTitle = selectedSheetTitleRef.current;
-    if (!token || !sheet) {
+    if (!isDirectIntakeAvailable() && (!token || !sheet)) {
       setErrorMessage('Vui lòng kết nối Google Drive trước khi chạy test.');
       return;
     }
@@ -1256,7 +1267,7 @@ export default function App() {
         setBatchTestStatus(
           `Đang gửi & đổ mẫu ${i + 1}/${samples.length}: ${sample.profile.name}…`
         );
-        // 1) Post through real server endpoint (automatically forwards via 24/7 Apps Script webhook)
+        // 1) Post through server/Apps Script 24/7 intake
         const serverRes = await submitPayloadToServer(sample);
         let rowNumber = serverRes.sheetRowNumber ?? 0;
         let action: 'append' | 'update' = 'append';
@@ -1276,7 +1287,7 @@ export default function App() {
           timestamp = result.timestamp;
           columnCount = result.columnCount;
 
-          if (adminTokenRef.current) {
+          if (adminTokenRef.current && adminBackendRef.current === 'express') {
             await markServerSubmissionsSynced(adminTokenRef.current, [
               {
                 sid: sample.sid,
@@ -1304,7 +1315,9 @@ export default function App() {
         });
       }
       setBatchTestStatus(
-        `Đã test và lưu thành công 6/6 mẫu ngẫu nhiên qua máy chủ vào Google Sheet (dòng ${savedRows[0]}–${savedRows[savedRows.length - 1]}).`
+        savedRows.length > 0
+          ? `Đã test và lưu thành công 6/6 mẫu ngẫu nhiên vào Google Sheet (dòng ${savedRows[0]}–${savedRows[savedRows.length - 1]}).`
+          : 'Đã test và lưu thành công 6/6 mẫu ngẫu nhiên vào Google Sheet.'
       );
       await refreshLivePreview(token, sheet, tabTitle);
     } catch (err) {
@@ -1391,7 +1404,7 @@ export default function App() {
 
             {/* Admin right status, Drive controls & lock button */}
             <div className="flex flex-wrap items-center gap-2">
-              {!isDriveConnected ? (
+              {!isDriveConnected && !selectedSpreadsheet ? (
                 <>
                   {(serverPendingCount > 0 || queuedRecords.length > 0) && (
                     <span className="hidden text-[11px] text-[#f5d062] sm:inline">
@@ -1465,15 +1478,17 @@ export default function App() {
                     <ExternalLink className="h-3 w-3" />
                   </a>
 
-                  <button
-                    type="button"
-                    onClick={handleSignOut}
-                    className="rounded-lg border border-[#1f7a57] bg-[#063322] p-1.5 text-[#9ec4b0] transition hover:text-white cursor-pointer"
-                    title={`Đăng xuất Google (${user?.email ?? ''})`}
-                    aria-label="Đăng xuất Google"
-                  >
-                    <LogOut className="h-3.5 w-3.5" />
-                  </button>
+                  {isDriveConnected && (
+                    <button
+                      type="button"
+                      onClick={handleSignOut}
+                      className="rounded-lg border border-[#1f7a57] bg-[#063322] p-1.5 text-[#9ec4b0] transition hover:text-white cursor-pointer"
+                      title={`Đăng xuất Google (${user?.email ?? ''})`}
+                      aria-label="Đăng xuất Google"
+                    >
+                      <LogOut className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </>
               )}
 
@@ -1580,15 +1595,15 @@ export default function App() {
       {/* Admin password modal */}
       <AdminPasswordModal
         isOpen={isAdminPasswordOpen}
+        fixedSpreadsheetUrl={FIXED_SPREADSHEET_URL}
         onSuccess={handleAdminUnlockSuccess}
-        onGoogleOwnerUnlock={handleGoogleOwnerAdminUnlock}
         onClose={() => setIsAdminPasswordOpen(false)}
       />
 
       {/* 24/7 Apps Script direct webhook setup modal (Admin only) */}
       <AppsScriptSetupModal
         isOpen={isAdminUnlocked && isWebhookSetupOpen}
-        adminToken={adminToken}
+        adminToken={adminBackend === 'express' ? adminToken : null}
         fixedSpreadsheetUrl={FIXED_SPREADSHEET_URL}
         webhookStatus={webhookStatus}
         onClose={() => setIsWebhookSetupOpen(false)}

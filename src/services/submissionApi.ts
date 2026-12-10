@@ -10,11 +10,29 @@ export class ApiRequestError extends Error {
   }
 }
 
+export type AdminAuthBackend = 'express' | 'apps_script' | 'none';
+
+export interface AdminAuthStatusResult {
+  configured: boolean;
+  needsSetup: boolean;
+  backend: AdminAuthBackend;
+  appsScriptReachable: boolean;
+}
+
+export interface AppsScriptSheetSnapshot {
+  spreadsheetId: string;
+  spreadsheetTitle: string;
+  spreadsheetUrl: string;
+  sheetTitle: string;
+  headers: string[];
+  rows: string[][];
+}
+
 const APPS_SCRIPT_URL_REGEX =
   /^https:\/\/script\.google\.com\/macros\/s\/[a-zA-Z0-9_-]{20,}\/exec$/;
 
-// Public write-only Google Apps Script form intake endpoint bound to the fixed Google Sheet.
-// Used automatically as a fallback when the app is opened via a static-only Share URL where /api/* is unavailable (404).
+// Public Google Apps Script Web App bound to the fixed Google Sheet.
+// Serves as both 24/7 direct intake fallback and serverless Admin backend on static Share URLs where /api/* is unavailable (404).
 const FALLBACK_PUBLIC_INTAKE_URL =
   'https://script.google.com/macros/s/AKfycbzHGNJ8Mc0G67aY-lJFGyk2kCpTatXxSEGN5p4kg6NmB4OtmC9SedPCPpv833IffaIy/exec';
 
@@ -72,9 +90,43 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
     );
   }
   if (!isJson) {
-    throw new ApiRequestError('Máy chủ API không khả dụng trên liên kết tĩnh này.', 404);
+    throw new ApiRequestError(
+      'Máy chủ API không khả dụng trên liên kết tĩnh này.',
+      404
+    );
   }
   return data;
+}
+
+async function postToPublicAppsScript<T extends Record<string, unknown>>(
+  bodyObj: unknown
+): Promise<T> {
+  const intakeUrl = getPublicIntakeWebhookUrl();
+  if (!intakeUrl) {
+    throw new ApiRequestError('Chưa cấu hình đường dẫn Apps Script 24/7.', 503);
+  }
+
+  const body = JSON.stringify(bodyObj);
+  const res = await fetch(intakeUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body,
+    redirect: 'follow',
+    keepalive: body.length < 60_000,
+  });
+
+  if (!res.ok) {
+    throw new ApiRequestError(
+      `Không kết nối được tới Apps Script (${res.status}).`,
+      res.status
+    );
+  }
+
+  const parsed = (await res.json().catch(() => null)) as T | null;
+  if (!parsed || typeof parsed !== 'object') {
+    throw new ApiRequestError('Apps Script trả phản hồi không hợp lệ.', 502);
+  }
+  return parsed;
 }
 
 function formatLocalVietnamNow(): string {
@@ -95,7 +147,7 @@ function formatLocalVietnamNow(): string {
 }
 
 /**
- * Sends a student submission directly to the public write-only Google Apps Script Web App
+ * Sends a student submission directly to the public Google Apps Script Web App
  * using a CORS-simple text/plain POST. Used automatically when /api/submissions is unavailable (e.g., static Share URL).
  */
 async function submitPayloadDirectToAppsScript(payload: FormPayload): Promise<{
@@ -106,37 +158,16 @@ async function submitPayloadDirectToAppsScript(payload: FormPayload): Promise<{
   syncedToSheet: boolean;
   sheetRowNumber: number | null;
 }> {
-  const intakeUrl = getPublicIntakeWebhookUrl();
-  if (!intakeUrl) {
-    throw new ApiRequestError('Chưa cấu hình đường dẫn nhận dữ liệu 24/7.', 503);
-  }
-
-  const body = JSON.stringify(payload);
-  const res = await fetch(intakeUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body,
-    redirect: 'follow',
-    keepalive: body.length < 60_000,
-  });
-
-  if (!res.ok) {
-    throw new ApiRequestError(
-      `Không thể gửi dữ liệu tới Google Sheet (${res.status}).`,
-      res.status
-    );
-  }
-
-  const parsed = (await res.json().catch(() => null)) as {
+  const parsed = await postToPublicAppsScript<{
     ok?: boolean;
     rowNumber?: number;
     timestamp?: string;
     error?: string;
-  } | null;
+  }>(payload);
 
-  if (!parsed || parsed.ok !== true) {
+  if (parsed.ok !== true) {
     throw new ApiRequestError(
-      parsed?.error || 'Google Sheet từ chối bản ghi.',
+      parsed.error || 'Google Sheet từ chối bản ghi.',
       502
     );
   }
@@ -164,7 +195,6 @@ export async function submitPayloadToServer(payload: FormPayload): Promise<{
 }> {
   const body = JSON.stringify(payload);
 
-  // If we already detected static-only hosting (no Express backend), send directly to Apps Script without hitting 404
   if (backendAvailableHint === false) {
     return submitPayloadDirectToAppsScript(payload);
   }
@@ -187,7 +217,6 @@ export async function submitPayloadToServer(payload: FormPayload): Promise<{
     backendAvailableHint = true;
     return parsed;
   } catch (err) {
-    // On static-only Share URLs where /api/* returns 404/405 or HTML, seamlessly fall back to direct Apps Script delivery
     if (
       err instanceof ApiRequestError &&
       (err.status === 404 || err.status === 405)
@@ -195,7 +224,6 @@ export async function submitPayloadToServer(payload: FormPayload): Promise<{
       backendAvailableHint = false;
       return submitPayloadDirectToAppsScript(payload);
     }
-    // Also fall back to direct Apps Script if the Express server is unreachable
     if (isDirectIntakeAvailable()) {
       try {
         return await submitPayloadDirectToAppsScript(payload);
@@ -236,11 +264,8 @@ export function sendBeaconPayload(payload: FormPayload): boolean {
   }
 }
 
-export async function getAdminAuthStatus(): Promise<{
-  configured: boolean;
-  needsSetup: boolean;
-  backendAvailable: boolean;
-}> {
+export async function getAdminAuthStatus(): Promise<AdminAuthStatusResult> {
+  // 1) Try local/Cloud Run Express server first
   try {
     const res = await fetch('/api/admin/status');
     const data = await parseJsonResponse<{
@@ -251,27 +276,89 @@ export async function getAdminAuthStatus(): Promise<{
     return {
       configured: Boolean(data.configured),
       needsSetup: Boolean(data.needsSetup),
-      backendAvailable: true,
+      backend: 'express',
+      appsScriptReachable: isDirectIntakeAvailable(),
     };
   } catch (err) {
     if (
-      err instanceof ApiRequestError &&
-      (err.status === 404 || err.status === 405)
+      !(
+        err instanceof ApiRequestError &&
+        (err.status === 404 || err.status === 405)
+      )
     ) {
-      backendAvailableHint = false;
+      // Network error on /api -> still probe Apps Script below
+    }
+    backendAvailableHint = false;
+  }
+
+  // 2) On static Share URLs (no Express /api/*), safely probe Apps Script using ping: true (never writes any row)
+  if (isDirectIntakeAvailable()) {
+    try {
+      const probe = await postToPublicAppsScript<{
+        ok?: boolean;
+        pong?: boolean;
+        adminSupported?: boolean;
+        configured?: boolean;
+        needsSetup?: boolean;
+      }>({ ping: true, probeAdmin: true });
+
+      if (probe.ok === true && probe.adminSupported === true) {
+        const configured = Boolean(probe.configured);
+        return {
+          configured,
+          needsSetup: Boolean(probe.needsSetup ?? !configured),
+          backend: 'apps_script',
+          appsScriptReachable: true,
+        };
+      }
       return {
         configured: false,
         needsSetup: false,
-        backendAvailable: false,
+        backend: 'none',
+        appsScriptReachable: Boolean(probe.ok),
+      };
+    } catch {
+      return {
+        configured: false,
+        needsSetup: false,
+        backend: 'none',
+        appsScriptReachable: false,
       };
     }
-    throw err;
   }
+
+  return {
+    configured: false,
+    needsSetup: false,
+    backend: 'none',
+    appsScriptReachable: false,
+  };
 }
 
 export async function setupAdminPassword(
-  password: string
+  password: string,
+  backend: AdminAuthBackend = 'express'
 ): Promise<{ ok: boolean; token: string; expiresAt: number }> {
+  if (backend === 'apps_script') {
+    const data = await postToPublicAppsScript<{
+      ok?: boolean;
+      token?: string;
+      expiresAt?: number;
+      error?: string;
+    }>({ action: 'admin_setup', password });
+    if (!data.ok || !data.token) {
+      throw new ApiRequestError(
+        data.error || 'Không thể thiết lập mật khẩu Admin.',
+        400
+      );
+    }
+    return {
+      ok: true,
+      token: data.token,
+      expiresAt: Number(data.expiresAt || Date.now() + 6 * 60 * 60 * 1000),
+    };
+  }
+
   const res = await fetch('/api/admin/setup', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -281,14 +368,69 @@ export async function setupAdminPassword(
 }
 
 export async function loginAdmin(
-  password: string
+  password: string,
+  backend: AdminAuthBackend = 'express'
 ): Promise<{ ok: boolean; token: string; expiresAt: number }> {
+  if (backend === 'apps_script') {
+    const data = await postToPublicAppsScript<{
+      ok?: boolean;
+      token?: string;
+      expiresAt?: number;
+      error?: string;
+    }>({ action: 'admin_login', password });
+    if (!data.ok || !data.token) {
+      throw new ApiRequestError(
+        data.error || 'Mật khẩu Admin không đúng. Vui lòng thử lại.',
+        401
+      );
+    }
+    return {
+      ok: true,
+      token: data.token,
+      expiresAt: Number(data.expiresAt || Date.now() + 6 * 60 * 60 * 1000),
+    };
+  }
+
   const res = await fetch('/api/admin/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ password }),
   });
   return parseJsonResponse(res);
+}
+
+export async function fetchSheetViaAppsScript(
+  adminToken: string
+): Promise<AppsScriptSheetSnapshot> {
+  const data = await postToPublicAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    error?: string;
+    spreadsheetId?: string;
+    spreadsheetTitle?: string;
+    spreadsheetUrl?: string;
+    sheetTitle?: string;
+    headers?: string[];
+    rows?: string[][];
+  }>({ action: 'admin_read_sheet', token: adminToken });
+
+  if (!data.ok) {
+    throw new ApiRequestError(
+      data.error || 'Không thể đọc dữ liệu Google Sheet.',
+      data.unauthorized ? 401 : 400
+    );
+  }
+
+  return {
+    spreadsheetId: String(data.spreadsheetId || ''),
+    spreadsheetTitle: String(
+      data.spreadsheetTitle || 'Kiến Tạo Thịnh Vượng 2027 - Dữ liệu học viên'
+    ),
+    spreadsheetUrl: String(data.spreadsheetUrl || ''),
+    sheetTitle: String(data.sheetTitle || 'Sheet1'),
+    headers: Array.isArray(data.headers) ? data.headers : [],
+    rows: Array.isArray(data.rows) ? data.rows : [],
+  };
 }
 
 export async function logoutAdmin(adminToken: string): Promise<void> {
